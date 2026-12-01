@@ -1,0 +1,6 @@
+{
+  "name": "Accordeur Virtuose - Tuner & Tempéraments",
+  "description": "Application mobile de précision pour accorder tous les instruments de musique avec accordages personnalisables, tempéraments historiques et générateur de son.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

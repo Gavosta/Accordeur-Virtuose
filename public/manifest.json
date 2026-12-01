@@ -1,0 +1,18 @@
+{
+  "name": "Accordeur Virtuose - Tuner & Tempéraments",
+  "short_name": "Accordeur",
+  "description": "Accordeur chromatique de précision, dictionnaire d'accords avec frettes, lecteur de tablatures avec transposition et import PDF OCR.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0a0a0c",
+  "theme_color": "#0a0a0c",
+  "orientation": "portrait-primary",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
