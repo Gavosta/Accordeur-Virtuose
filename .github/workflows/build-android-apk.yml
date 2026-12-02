@@ -23,22 +23,32 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: 22
-          cache: npm
+          package-manager-cache: false
 
       - name: Setup Java 21 (Android Gradle)
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 21
 
+      - name: Setup Android SDK 35
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platforms;android-35 build-tools;35.0.0 platform-tools'
+
       - name: Install dependencies
-        run: npm ci
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --legacy-peer-deps --no-audit --no-fund
+          else
+            npm install --legacy-peer-deps --no-audit --no-fund
+          fi
 
       - name: TypeScript check & Vite production build
         run: |
@@ -49,17 +59,16 @@ jobs:
         run: npx cap sync android
 
       - name: Build Debug APK
+        working-directory: ./android
         run: |
-          cd android
           chmod +x gradlew
           ./gradlew assembleDebug --no-daemon
 
       - name: Rename APK output
-        run: |
-          cp android/app/build/outputs/apk/debug/app-debug.apk Accordeur-Virtuose-debug.apk
+        run: cp android/app/build/outputs/apk/debug/app-debug.apk Accordeur-Virtuose-debug.apk
 
       - name: Upload APK Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: Accordeur-Virtuose-Android-APK
           path: Accordeur-Virtuose-debug.apk
