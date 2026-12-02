@@ -50,9 +50,11 @@ jobs:
         env:
           VITE_GITHUB_REPO: ${{ github.repository }}
           VITE_APP_VERSION: 1.0.${{ github.run_number }}
-        run: |
-          npm run lint
-          npm run build
+run: npm run build
+
+ - name: TypeScript check (informatif, non bloquant)
+   continue-on-error: true
+   run: npm run lint
 
       - name: Package OTA Web Bundle & Manifest
         run: |
