@@ -1,4 +1,4 @@
-name: Build Android APK
+name: Build & Release Android APK + OTA Update
 
 on:
   push:
@@ -7,15 +7,11 @@ on:
       - master
     tags:
       - 'v*'
-  pull_request:
-    branches:
-      - main
-      - master
   workflow_dispatch:
 
 jobs:
-  build-apk:
-    name: Build Android APK (Capacitor)
+  build-and-release:
+    name: Build Android APK & Publish GitHub Release
     runs-on: ubuntu-latest
 
     permissions:
@@ -28,7 +24,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v5
         with:
-          node-version: 22
+          node-version: 24
           package-manager-cache: false
 
       - name: Setup Java 21 (Android Gradle)
@@ -51,31 +47,62 @@ jobs:
           fi
 
       - name: TypeScript check & Vite production build
+        env:
+          VITE_GITHUB_REPO: ${{ github.repository }}
+          VITE_APP_VERSION: 1.0.${{ github.run_number }}
         run: |
           npm run lint
           npm run build
 
+      - name: Package OTA Web Bundle & Manifest
+        run: |
+          (cd dist && zip -r ../web-update-bundle.zip .)
+          SHORT_SHA="${GITHUB_SHA::7}"
+          cat <<EOF > update-manifest.json
+          {
+            "version": "1.0.${{ github.run_number }}",
+            "runNumber": ${{ github.run_number }},
+            "commit": "${SHORT_SHA}",
+            "publishedAt": "$(date -u +"%Y-%m-%dT%H:%M:%SZ")",
+            "bundleAssetName": "web-update-bundle.zip",
+            "apkAssetName": "Accordeur-Virtuose.apk",
+            "releaseNotes": "Mise à jour automatique depuis GitHub (${SHORT_SHA})"
+          }
+          EOF
+
       - name: Sync Capacitor Android project
         run: npx cap sync android
 
-      - name: Build Debug APK
+      - name: Build Android APK
         working-directory: ./android
         run: |
           chmod +x gradlew
           ./gradlew assembleDebug --no-daemon
 
-      - name: Rename APK output
-        run: cp android/app/build/outputs/apk/debug/app-debug.apk Accordeur-Virtuose-debug.apk
+      - name: Prepare APK Asset
+        run: cp android/app/build/outputs/apk/debug/app-debug.apk Accordeur-Virtuose.apk
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v6
         with:
           name: Accordeur-Virtuose-Android-APK
-          path: Accordeur-Virtuose-debug.apk
+          path: |
+            Accordeur-Virtuose.apk
+            web-update-bundle.zip
+            update-manifest.json
           retention-days: 30
 
-      - name: Attach APK to GitHub Release (on tag v*)
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Publish GitHub Release (APK + OTA Bundle)
         uses: softprops/action-gh-release@v2
         with:
-          files: Accordeur-Virtuose-debug.apk
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'latest' }}
+          name: ${{ startsWith(github.ref, 'refs/tags/v') && format('Accordeur Virtuose {0}', github.ref_name) || format('Accordeur Virtuose v1.0.{0} (APK + OTA)', github.run_number) }}
+          body: |
+            ### Accordeur Virtuose — Build Android & Mise à jour directe (v1.0.${{ github.run_number }})
+            - **Téléchargement direct mobile/tablette** : téléchargez **`Accordeur-Virtuose.apk`** ci-dessous et installez-le sur Android.
+            - **Mises à jour futures sans re-télécharger l'APK** : l'application installée télécharge automatiquement **`web-update-bundle.zip`** depuis Paramètres → *Vérifier GitHub*.
+          make_latest: true
+          files: |
+            Accordeur-Virtuose.apk
+            web-update-bundle.zip
+            update-manifest.json

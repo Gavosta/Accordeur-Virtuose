@@ -1,59 +1,44 @@
 # Accordeur Virtuose - Tuner & Tempéraments
 
-Application mobile et web pour musiciens combinant accordeur de précision, tempéraments historiques, dictionnaire d'accords interactif, lecteur de tablatures/paroles avec transposition et import PDF/Image par OCR.
+Application mobile et web pour musiciens combinant accordeur de précision, tempéraments historiques, dictionnaire d'accords interactif, lecteur de tablatures/paroles avec transposition, import PDF/Image par OCR et synchronisation avec votre compte Google Drive personnel.
 
-## Fonctionnalités principales
+## Télécharger l'application Android (`.apk`) depuis GitHub Releases
 
-- **Accordeur haute précision** : détection en temps réel par microphone, réglages de référence `A4`, choix des tempéraments (Tempérament Égal, Werckmeister, Kirnberger, Pythagoricien, etc.) et générateur de notes.
-- **Onglet Tabs & Paroles** :
-  - **Import PDF & Images avec OCR intégré (`tesseract.js`)** : extraction automatique des paroles, accords et tablatures même sur des partitions scannées.
-  - **Défilement automatique intelligent** : démarrage automatique au chargement d'une partition (désactivable) avec contrôle continu de la vitesse (`0.5×` à `5.0×`).
-  - **Moteur de transposition & Sélecteur de tonalité** : choix parmi les 24 tonalités majeures/mineures, transposition des accords et des numéros de frettes dans les tablatures.
-  - **Tous les accords de la tonalité avec frettes** : affichage des diagrammes SVG et des numéros de frettes pour tous les accords compatibles (de base, 7e, 9e, sus4, positions CAGED sur le manche) avec écoute audio.
-  - **Base de données locale synchronisée (IndexedDB)** : ajout, modification, regroupement par versions (`Solo`, `Intro`, `Tabs`) et suppression persistés hors ligne.
+1. Ouvrez la page **Releases** à droite de votre dépôt GitHub (section **Releases**).
+2. Cliquez sur la dernière version publiée et téléchargez directement **`Accordeur-Virtuose.apk`**.
+3. Ouvrez le fichier `.apk` sur votre téléphone ou tablette Android pour l'installer.
+
+> Chaque push sur `main` (ou exécution manuelle dans l'onglet **Actions**) génère et publie automatiquement un nouvel `.apk` ainsi que le paquet de mise à jour OTA dans **Releases**.
 
 ---
 
-## Mettre le projet sur GitHub
+## Mises à jour automatiques sans re-télécharger l'APK
 
-```bash
-git init
-git add .
-git commit -m "Initial commit - Accordeur Virtuose Android & Web"
-git branch -M main
-git remote add origin https://github.com/<VOTRE_UTILISATEUR>/<VOTRE_DEPOT>.git
-git push -u origin main
-```
+Une fois l'application installée sur mobile ou tablette :
+- Ouvrez **Paramètres → Mises à jour GitHub en direct**.
+- L'application vérifie la dernière Release sur votre dépôt GitHub et installe les nouvelles fonctionnalités en direct (Over-The-Air via `web-update-bundle.zip`), sans devoir re-télécharger ni réinstaller l'APK.
 
 ---
 
-## Générer l'application mobile Android (`.apk`)
+## Sauvegarde sur Compte Google (Google Drive)
 
-### Méthode 1 : Compilation automatique via GitHub Actions (recommandée)
+- Ouvrez **Paramètres → Compte Google & Drive Personnel** et connectez-vous avec **Google**.
+- Vos tablatures, paroles, accordages personnalisés, sessions d'accordage et réglages sont stockés directement dans l'espace privé de **votre Google Drive** (aucune base de données Firebase partagée).
 
-Ce dépôt inclut le workflow `.github/workflows/build-android-apk.yml`.
-1. Poussez votre code sur la branche `main` sur GitHub.
-2. Ouvrez l'onglet **Actions** de votre dépôt GitHub et sélectionnez le workflow **Build Android APK**.
-3. Téléchargez l'artefact **`Accordeur-Virtuose-Android-APK`** contenant `Accordeur-Virtuose-debug.apk`.
-4. Transférez le fichier `.apk` sur votre téléphone Android et installez-le.
+---
 
-> Astuce : Si vous créez un tag `v1.0.0` (`git tag v1.0.0 && git push --tags`), GitHub créera automatiquement une **Release** avec l'APK prêt à télécharger.
-
-### Méthode 2 : Compilation locale avec Android Studio / Gradle
-
-Prérequis : Node.js 20+, Java JDK 21 et Android SDK.
+## Compilation locale
 
 ```bash
 npm install
+npm run lint
 npm run build
 npx cap sync android
 ```
 
-Puis au choix :
-- Ouvrir dans Android Studio : `npm run cap:open` et cliquer sur **Build > Build Bundle(s) / APK(s) > Build APK(s)**
-- Ou en ligne de commande :
-  ```bash
-  cd android
-  ./gradlew assembleDebug
-  ```
-  L'APK généré se trouve dans : `android/app/build/outputs/apk/debug/app-debug.apk`.
+Puis dans Android Studio (`npm run cap:open`) ou via Gradle :
+
+```bash
+cd android
+./gradlew assembleDebug
+```

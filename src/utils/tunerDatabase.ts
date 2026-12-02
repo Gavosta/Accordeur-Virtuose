@@ -10,8 +10,18 @@
  * - Database health statistics & automatic optimization
  */
 
-import { TuningSessionRecord, InstrumentPreset } from '../types/tuner';
+import { TuningSessionRecord, InstrumentPreset, TunerSettings } from '../types/tuner';
 import { SongData, PRELOADED_SONGS } from './songTabsParser';
+
+export interface CloudSyncPayload {
+  schemaVersion: number;
+  updatedAt: string;
+  sessions: TuningSessionRecord[];
+  customInstruments: InstrumentPreset[];
+  songs: SongData[];
+  deletedSongIds: string[];
+  settings?: TunerSettings;
+}
 
 const DB_NAME = 'AccordeurVirtuose_DB';
 const DB_VERSION = 3;
@@ -208,6 +218,7 @@ class TunerDatabase {
       localStorage.setItem(LEGACY_SESSIONS_KEY, JSON.stringify(this.sessionsCache));
       localStorage.setItem(LEGACY_INSTRUMENTS_KEY, JSON.stringify(this.instrumentsCache));
       localStorage.setItem(LEGACY_SONGS_KEY, JSON.stringify(this.songsCache));
+      localStorage.setItem(LEGACY_DELETED_SONGS_KEY, JSON.stringify(Array.from(this.deletedSongIds)));
     } catch {
       // Quota exceeded: IndexedDB handles it without limit
     }
@@ -581,6 +592,65 @@ class TunerDatabase {
       sessionsImported: newSessions.length,
       instrumentsImported: newInsts.length,
       songsImported: songsCount
+    };
+  }
+
+  /**
+   * Export full user payload for Google Drive cloud sync
+   */
+  public exportSyncPayload(settings?: TunerSettings): CloudSyncPayload {
+    return {
+      schemaVersion: DB_VERSION,
+      updatedAt: new Date().toISOString(),
+      sessions: [...this.sessionsCache],
+      customInstruments: [...this.instrumentsCache],
+      songs: [...this.songsCache],
+      deletedSongIds: Array.from(this.deletedSongIds),
+      settings
+    };
+  }
+
+  /**
+   * Restore user payload from Google Drive cloud backup
+   */
+  public async importCloudSyncPayload(payload: CloudSyncPayload): Promise<{
+    songsCount: number;
+    instrumentsCount: number;
+    sessionsCount: number;
+  }> {
+    if (!payload || !Array.isArray(payload.songs) || !Array.isArray(payload.sessions)) {
+      throw new Error('Données Google Drive invalides.');
+    }
+
+    this.sessionsCache = payload.sessions || [];
+    this.instrumentsCache = payload.customInstruments || [];
+    this.songsCache = payload.songs || [];
+    this.deletedSongIds = new Set(payload.deletedSongIds || []);
+
+    this.persistCacheToLocalStorage();
+    localStorage.setItem('accordeur_last_backup_date', new Date().toLocaleDateString('fr-FR'));
+
+    if (this.db) {
+      try {
+        const tx = this.db.transaction([STORE_SESSIONS, STORE_INSTRUMENTS, STORE_SONGS], 'readwrite');
+        tx.objectStore(STORE_SESSIONS).clear();
+        this.sessionsCache.forEach(s => tx.objectStore(STORE_SESSIONS).put(s));
+
+        tx.objectStore(STORE_INSTRUMENTS).clear();
+        this.instrumentsCache.forEach(i => tx.objectStore(STORE_INSTRUMENTS).put(i));
+
+        tx.objectStore(STORE_SONGS).clear();
+        this.songsCache.forEach(s => tx.objectStore(STORE_SONGS).put(s));
+      } catch (e) {
+        console.warn('IndexedDB restore fallback:', e);
+      }
+    }
+
+    this.notifyListeners();
+    return {
+      songsCount: this.songsCache.length,
+      instrumentsCount: this.instrumentsCache.length,
+      sessionsCount: this.sessionsCache.length
     };
   }
 

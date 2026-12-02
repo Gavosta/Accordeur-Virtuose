@@ -6,7 +6,8 @@ import { StringSelector } from './StringSelector';
 import { InteractiveInstrumentTuner } from './InteractiveInstrumentTuner';
 import { getTemperamentById, SOLFEGE_MAP } from '../utils/temperaments';
 import { TRANSPOSING_INSTRUMENTS } from '../utils/transpositionData';
-import { Mic, MicOff, Settings, Volume2, ShieldAlert, Sparkles, SlidersHorizontal, RefreshCw, BookmarkPlus, ArrowLeftRight, Radio, Music, Activity, Guitar, LayoutGrid } from 'lucide-react';
+import { Mic, MicOff, Settings, Volume2, ShieldAlert, Sparkles, SlidersHorizontal, RefreshCw, BookmarkPlus, ArrowLeftRight, Radio, Music, Activity, Guitar, LayoutGrid, Cloud } from 'lucide-react';
+import { GoogleUserProfile } from '../utils/googleDriveSync';
 
 interface TunerDisplayProps {
   isListening: boolean;
@@ -35,6 +36,8 @@ interface TunerDisplayProps {
   onSimulateSound?: () => void;
   selectedCapoFret: number;
   mediaStream: MediaStream | null;
+  googleUser?: GoogleUserProfile | null;
+  hasUpdateAvailable?: boolean;
 }
 
 export const TunerDisplay: React.FC<TunerDisplayProps> = ({
@@ -63,7 +66,9 @@ export const TunerDisplay: React.FC<TunerDisplayProps> = ({
   hasMicPermissionError,
   onSimulateSound,
   selectedCapoFret,
-  mediaStream
+  mediaStream,
+  googleUser = null,
+  hasUpdateAvailable = false
 }) => {
   const [displayView, setDisplayView] = useState<'instrument' | 'gauge'>('instrument');
 
@@ -78,21 +83,21 @@ export const TunerDisplay: React.FC<TunerDisplayProps> = ({
   const isActive = isListening && pitchResult !== null && pitchResult.frequency > 0;
 
   return (
-    <div className="flex flex-col min-h-[calc(100vh-4rem)] max-w-md mx-auto w-full px-4 pt-3 pb-24">
-      {/* Top Bar Contract: Brand + Quick Actions */}
-      <header className="flex items-center justify-between py-2 border-b border-neutral-800/80 mb-3">
-        <div className="flex flex-col">
-          <h1 className="text-base font-extrabold tracking-tight text-white flex items-center gap-1.5">
-            <span>ACCORDEUR VIRTUOSE</span>
+    <div className="flex flex-col min-h-[calc(100vh-4rem)] max-w-lg md:max-w-2xl mx-auto w-full px-3 sm:px-5 pt-safe-header pb-24">
+      {/* Top Bar Contract: Brand + Uncluttered Quick Actions (Protected from mobile status bar) */}
+      <header className="flex items-center justify-between gap-2 py-2 border-b border-neutral-800/80 mb-3">
+        <div className="flex flex-col min-w-0">
+          <h1 className="text-sm sm:text-base font-extrabold tracking-tight text-white flex items-center gap-1.5 truncate">
+            <span className="truncate">ACCORDEUR VIRTUOSE</span>
           </h1>
-          <div className="flex items-center gap-1.5 text-[11px] text-neutral-400 font-mono">
+          <div className="flex items-center gap-1.5 text-[10px] sm:text-[11px] text-neutral-400 font-mono truncate">
             <span>{settings.a4Frequency} Hz</span>
             <span>·</span>
-            <span>{currentTemp.shortName}</span>
+            <span className="truncate">{currentTemp.shortName}</span>
             {hasTransposition && (
               <>
                 <span>·</span>
-                <span className="text-sky-400">
+                <span className="text-sky-400 shrink-0">
                   {selectedCapoFret > 0 ? `Capo ${selectedCapoFret}` : activeTransInst.keyName}
                 </span>
               </>
@@ -100,42 +105,42 @@ export const TunerDisplay: React.FC<TunerDisplayProps> = ({
           </div>
         </div>
 
-        {/* Header Right Actions */}
-        <div className="flex items-center gap-1.5">
-          {/* Studio Recording & Chord Detection button */}
+        {/* Header Right Actions (Compact on mobile, expanded on tablet/desktop) */}
+        <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
+          {/* Studio Recording & Chord Detection button (tablet/desktop; mobile uses bottom bar) */}
           <button
             onClick={onOpenStudio}
-            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 active:scale-95 text-rose-300 border border-rose-500/30 text-xs font-semibold transition-all min-h-[38px]"
+            className="hidden sm:flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 active:scale-95 text-rose-300 border border-rose-500/30 text-xs font-semibold transition-all min-h-[36px]"
             title="Studio d'Enregistrement & Détection d'Accords"
           >
             <span className="w-2 h-2 rounded-full bg-rose-500" />
-            <span className="hidden sm:inline">Studio</span>
+            <span>Studio</span>
           </button>
 
-          {/* Mode Accords button */}
+          {/* Mode Accords button (tablet/desktop; mobile uses bottom bar) */}
           <button
             onClick={onOpenChordLibrary}
-            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-amber-500/10 hover:bg-amber-500/20 active:scale-95 text-amber-300 border border-amber-500/30 text-xs font-semibold transition-all min-h-[38px]"
+            className="hidden sm:flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-amber-500/10 hover:bg-amber-500/20 active:scale-95 text-amber-300 border border-amber-500/30 text-xs font-semibold transition-all min-h-[36px]"
             title="Dictionnaire d'Accords Multi-Instruments"
           >
             <Music className="w-4 h-4 text-amber-400" />
-            <span className="hidden sm:inline">Accords</span>
+            <span>Accords</span>
           </button>
 
-          {/* Mode Chart avec tous les accords */}
+          {/* Mode Chart avec tous les accords (tablet/desktop; mobile uses bottom bar) */}
           <button
             onClick={onOpenChordChart || onOpenScaleLibrary}
-            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-purple-500/10 hover:bg-purple-500/20 active:scale-95 text-purple-300 border border-purple-500/30 text-xs font-semibold transition-all min-h-[38px]"
+            className="hidden md:flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-purple-500/10 hover:bg-purple-500/20 active:scale-95 text-purple-300 border border-purple-500/30 text-xs font-semibold transition-all min-h-[36px]"
             title="Chart avec tous les accords (Grille 132 & accords par gamme)"
           >
             <LayoutGrid className="w-4 h-4 text-purple-400" />
-            <span className="hidden sm:inline">Chart</span>
+            <span>Chart</span>
           </button>
 
           {/* Quick Diapason Tone Generator Button */}
           <button
             onClick={onOpenToneGenSheet}
-            className="min-h-[38px] min-w-[38px] rounded-xl flex items-center justify-center text-neutral-400 hover:text-sky-300 hover:bg-neutral-800/80 transition-colors"
+            className="min-h-[36px] min-w-[36px] rounded-xl flex items-center justify-center text-neutral-400 hover:text-sky-300 hover:bg-neutral-800/80 transition-colors"
             title="Diapason de référence"
             aria-label="Diapason"
           >
@@ -145,7 +150,7 @@ export const TunerDisplay: React.FC<TunerDisplayProps> = ({
           {/* Quick Metronome Button */}
           <button
             onClick={onOpenMetronome}
-            className="min-h-[38px] px-2 rounded-xl flex items-center justify-center gap-1 text-neutral-400 hover:text-amber-300 hover:bg-neutral-800/80 transition-colors"
+            className="min-h-[36px] px-2 rounded-xl flex items-center justify-center gap-1 text-neutral-400 hover:text-amber-300 hover:bg-neutral-800/80 transition-colors"
             title="Métronome (BPM & Signatures)"
             aria-label="Métronome"
           >
@@ -153,14 +158,34 @@ export const TunerDisplay: React.FC<TunerDisplayProps> = ({
             <span className="text-[11px] font-mono font-bold hidden sm:inline text-amber-300">BPM</span>
           </button>
 
-          {/* Settings button */}
+          {/* Google Account / Drive Sync indicator button */}
           <button
             onClick={onOpenSettings}
-            className="min-h-[38px] min-w-[38px] rounded-xl flex items-center justify-center text-neutral-400 hover:text-white hover:bg-neutral-800/80 transition-colors"
-            title="Paramètres de précision"
+            className={`min-h-[36px] px-2 rounded-xl flex items-center justify-center gap-1 border transition-colors ${
+              googleUser
+                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                : 'bg-neutral-900 border-neutral-800 text-neutral-400 hover:text-white'
+            }`}
+            title={googleUser ? `Connecté : ${googleUser.email || 'Google Drive'}` : 'Connexion Google & Mises à jour'}
+            aria-label="Compte Google"
+          >
+            <Cloud className="w-3.5 h-3.5" />
+            <span className="text-[10px] font-bold hidden sm:inline">
+              {googleUser ? 'Drive' : 'Compte'}
+            </span>
+          </button>
+
+          {/* Settings button with optional GitHub update dot */}
+          <button
+            onClick={onOpenSettings}
+            className="relative min-h-[36px] min-w-[36px] rounded-xl flex items-center justify-center text-neutral-400 hover:text-white hover:bg-neutral-800/80 transition-colors"
+            title="Paramètres, Google Drive & Mises à jour"
             aria-label="Paramètres"
           >
             <Settings className="w-4 h-4" />
+            {hasUpdateAvailable && (
+              <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-sky-400 animate-ping" />
+            )}
           </button>
         </div>
       </header>

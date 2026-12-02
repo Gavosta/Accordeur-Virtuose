@@ -42,6 +42,8 @@ import { MetronomeSheet } from './components/MetronomeSheet';
 import { ScaleLibrarySheet } from './components/ScaleLibrarySheet';
 import { UltimateChordChartSheet } from './components/UltimateChordChartSheet';
 import { SongTabsSheet } from './components/SongTabsSheet';
+import { initGoogleAuth, GoogleUserProfile } from './utils/googleDriveSync';
+import { checkGithubReleaseUpdate, GithubReleaseUpdateInfo } from './utils/githubUpdater';
 
 const SETTINGS_STORAGE_KEY = 'accordeur_virtuose_settings_v3';
 const INSTRUMENT_STORAGE_KEY = 'accordeur_virtuose_current_instrument';
@@ -76,6 +78,11 @@ export default function App() {
   const [isScaleLibraryOpen, setIsScaleLibraryOpen] = useState(false);
   const [isUltimateChartOpen, setIsUltimateChartOpen] = useState(false);
   const [isSongTabsOpen, setIsSongTabsOpen] = useState(false);
+
+  // Google Account & GitHub OTA Update state
+  const [googleUser, setGoogleUser] = useState<GoogleUserProfile | null>(null);
+  const [hasDriveToken, setHasDriveToken] = useState<boolean>(false);
+  const [availableGithubUpdate, setAvailableGithubUpdate] = useState<GithubReleaseUpdateInfo | null>(null);
 
   // Capo state
   const [selectedCapoFret, setSelectedCapoFret] = useState<number>(0);
@@ -410,6 +417,32 @@ export default function App() {
     };
   }, []);
 
+  // Initialize Google Auth & quiet startup GitHub Release check
+  useEffect(() => {
+    const unsubscribe = initGoogleAuth(
+      (profile, tokenReady) => {
+        setGoogleUser(profile);
+        setHasDriveToken(tokenReady);
+      },
+      () => {
+        setGoogleUser(null);
+        setHasDriveToken(false);
+      }
+    );
+
+    checkGithubReleaseUpdate()
+      .then((info) => {
+        if (info.hasUpdate) {
+          setAvailableGithubUpdate(info);
+        }
+      })
+      .catch(() => {
+        // Offline or no GitHub release yet; fail silently
+      });
+
+    return unsubscribe;
+  }, []);
+
   // Simulator helper: simulates a plucked string sound and tuner response
   const handleSimulateSound = () => {
     const baseFreq = 440;
@@ -499,6 +532,8 @@ export default function App() {
           onSimulateSound={handleSimulateSound}
           selectedCapoFret={selectedCapoFret}
           mediaStream={engineRef.current ? engineRef.current.getMediaStream() : null}
+          googleUser={googleUser}
+          hasUpdateAvailable={Boolean(availableGithubUpdate?.hasUpdate)}
         />
       </main>
 
@@ -622,6 +657,13 @@ export default function App() {
         onUpdateSettings={handleUpdateSettings}
         isOpen={isSettingsOpen}
         onClose={() => setIsSettingsOpen(false)}
+        googleUser={googleUser}
+        hasDriveToken={hasDriveToken}
+        onGoogleAuthUpdated={(user, tokenReady) => {
+          setGoogleUser(user);
+          setHasDriveToken(tokenReady);
+        }}
+        initialAvailableUpdate={availableGithubUpdate}
       />
 
       {/* Bibliothèque de Gammes Sheet */}

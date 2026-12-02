@@ -119,7 +119,7 @@ export const UltimateChordChartSheet: React.FC<UltimateChordChartSheetProps> = (
   return (
     <div className={`fixed inset-0 z-50 flex flex-col ${isDarkTheme ? 'bg-[#0f1117] text-white' : 'bg-slate-50 text-slate-900'} animate-in fade-in duration-150`}>
       {/* 1. TOP HEADER BANNER */}
-      <header className="bg-gradient-to-r from-purple-950 via-indigo-950 to-purple-950 border-b border-purple-800/40 px-4 py-3 shrink-0 shadow-lg text-white">
+      <header className="pt-safe-header bg-gradient-to-r from-purple-950 via-indigo-950 to-purple-950 border-b border-purple-800/40 px-4 py-3 shrink-0 shadow-lg text-white">
         <div className="max-w-7xl mx-auto flex flex-col md:flex-row md:items-center justify-between gap-3">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2.5">

@@ -551,12 +551,12 @@ export const SongTabsSheet: React.FC<SongTabsSheetProps> = ({
   return (
     <div className="fixed inset-0 z-50 flex flex-col bg-[#111113] text-white animate-in fade-in duration-150">
       {/* 1. TOP HEADER */}
-      <header className="h-14 px-3 sm:px-4 bg-[#18181b] border-b border-neutral-800 flex items-center justify-between shrink-0">
-        <div className="flex items-center gap-2 sm:gap-2.5 min-w-0">
+      <header className="pt-safe-header px-3 sm:px-4 py-2 bg-[#18181b] border-b border-neutral-800 flex flex-wrap items-center justify-between gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 min-w-0 flex-1">
           {/* Song selector button */}
           <button
             onClick={() => setIsSongListOpen(prev => !prev)}
-            className="flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-neutral-900 hover:bg-neutral-850 border border-neutral-800 transition-colors min-w-0 max-w-[200px] sm:max-w-[280px]"
+            className="flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-neutral-900 hover:bg-neutral-850 border border-neutral-800 transition-colors min-w-0 max-w-[175px] sm:max-w-[260px]"
             title="Choisir un morceau"
           >
             <BookOpen className="w-4 h-4 text-sky-400 shrink-0" />
@@ -612,7 +612,7 @@ export const SongTabsSheet: React.FC<SongTabsSheetProps> = ({
           </button>
 
           {/* Global Search Bar */}
-          <div className="relative min-w-[130px] sm:min-w-[180px] md:min-w-[220px] max-w-[280px]">
+          <div className="relative order-last sm:order-none w-full sm:w-auto sm:min-w-[180px] md:min-w-[220px] sm:max-w-[280px]">
             <div className="relative flex items-center">
               <Search className="w-3.5 h-3.5 text-neutral-400 absolute left-2.5 pointer-events-none" />
               <input
@@ -625,7 +625,7 @@ export const SongTabsSheet: React.FC<SongTabsSheetProps> = ({
                   }
                 }}
                 placeholder="Rechercher titre, artiste, solo..."
-                className="w-full pl-8 pr-7 py-1 rounded-xl bg-neutral-900 border border-neutral-800 focus:border-sky-400 text-xs text-white placeholder-neutral-500 focus:outline-none transition-all shadow-inner"
+                className="w-full pl-8 pr-7 py-1.5 sm:py-1 rounded-xl bg-neutral-900 border border-neutral-800 focus:border-sky-400 text-xs text-white placeholder-neutral-500 focus:outline-none transition-all shadow-inner"
               />
               {searchQuery && (
                 <button
@@ -651,7 +651,7 @@ export const SongTabsSheet: React.FC<SongTabsSheetProps> = ({
         </div>
 
         {/* Database Sync Status Indicator & Close */}
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 self-start sm:self-auto">
           {/* Synchronized status badge */}
           <div 
             className="hidden md:flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-[11px] font-mono font-medium"
@@ -685,7 +685,7 @@ export const SongTabsSheet: React.FC<SongTabsSheetProps> = ({
           {/* Close sheet */}
           <button
             onClick={onClose}
-            className="w-9 h-9 rounded-full flex items-center justify-center text-neutral-400 hover:text-white hover:bg-neutral-800 transition-colors ml-1"
+            className="w-9 h-9 rounded-full flex items-center justify-center text-neutral-400 hover:text-white hover:bg-neutral-800 transition-colors"
             title="Fermer"
           >
             <X className="w-5 h-5" />

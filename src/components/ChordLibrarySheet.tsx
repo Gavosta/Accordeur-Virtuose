@@ -126,7 +126,7 @@ export const ChordLibrarySheet: React.FC<ChordLibrarySheetProps> = ({
   return (
     <div className="fixed inset-0 z-50 flex flex-col bg-[#121212] text-white animate-in fade-in duration-150">
       {/* 1. TOP APP BAR (← Chord Library ⚙️) */}
-      <header className="h-14 px-4 flex items-center justify-between border-b border-neutral-800/80 bg-[#161616] shrink-0">
+      <header className="pt-safe-header min-h-14 py-1.5 px-4 flex items-center justify-between border-b border-neutral-800/80 bg-[#161616] shrink-0">
         <div className="flex items-center gap-3">
           <button
             onClick={onClose}
