@@ -39,5 +39,4 @@ jobs:
           packages: 'platforms;android-35 build-tools;35.0.0 platform-tools'
 
       - name: Install dependencies
-        run: |
-          if [ -f
+        run: npm ci --legacy-peer-deps --no-audit --no-fund
