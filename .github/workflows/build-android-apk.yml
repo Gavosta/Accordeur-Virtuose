@@ -55,3 +55,20 @@ jobs:
 
       - name: Sync Capacitor Android project
         run: npx cap sync android
+      - name: Build Android APK
+        run: cd android && chmod +x gradlew && ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: Prepare APK asset
+        run: cp android/app/build/outputs/apk/debug/app-debug.apk Accordeur-Virtuose.apk
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Accordeur Virtuose v1.0.${{ github.run_number }}
+          body: Telechargez Accordeur-Virtuose.apk et installez-le sur Android.
+          make_latest: true
+          files: |
+            Accordeur-Virtuose.apk
+            web-update-bundle.zip
+            update-manifest.json
