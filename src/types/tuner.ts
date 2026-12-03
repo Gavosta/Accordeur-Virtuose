@@ -21,6 +21,8 @@ export interface PitchDetectionResult {
   inTune: boolean;
   solfege: string;
   displayNote: string;
+  isHolding?: boolean;
+  trendCentsPerSec?: number;
 }
 
 export interface InstrumentString {

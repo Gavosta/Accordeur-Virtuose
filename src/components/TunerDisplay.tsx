@@ -1,21 +1,42 @@
 import React, { useState } from 'react';
-import { InstrumentPreset, InstrumentString, NoteName, PitchDetectionResult, TunerSettings } from '../types/tuner';
+import { InstrumentPreset, InstrumentString, PitchDetectionResult, TunerSettings } from '../types/tuner';
 import { NeedleGauge } from './NeedleGauge';
 import { StrobeVisualizer } from './StrobeVisualizer';
 import { StringSelector } from './StringSelector';
 import { InteractiveInstrumentTuner } from './InteractiveInstrumentTuner';
 import { getTemperamentById, SOLFEGE_MAP } from '../utils/temperaments';
 import { TRANSPOSING_INSTRUMENTS } from '../utils/transpositionData';
-import { Mic, MicOff, Settings, Volume2, ShieldAlert, Sparkles, SlidersHorizontal, RefreshCw, BookmarkPlus, ArrowLeftRight, Radio, Music, Activity, Guitar, LayoutGrid, Cloud } from 'lucide-react';
+import {
+  Mic,
+  MicOff,
+  Settings,
+  ShieldAlert,
+  Sparkles,
+  SlidersHorizontal,
+  BookmarkPlus,
+  ArrowLeftRight,
+  Radio,
+  Music,
+  Activity,
+  Guitar,
+  LayoutGrid,
+  Cloud,
+  Wifi,
+  WifiOff,
+  RefreshCw
+} from 'lucide-react';
 import { GoogleUserProfile } from '../utils/googleDriveSync';
+import { OfflineSyncSnapshot } from '../utils/offlineSyncManager';
 
 interface TunerDisplayProps {
   isListening: boolean;
   onToggleListening: () => void;
   pitchResult: PitchDetectionResult | null;
+  livePitchRef?: React.MutableRefObject<PitchDetectionResult | null>;
   settings: TunerSettings;
   currentInstrument: InstrumentPreset;
   selectedStringId: string | null;
+  autoStringId?: string | null;
   onSelectString: (stringId: string | null) => void;
   tunedStringIds: Set<string>;
   onPlayStringReference: (str: InstrumentString) => void;
@@ -38,15 +59,18 @@ interface TunerDisplayProps {
   mediaStream: MediaStream | null;
   googleUser?: GoogleUserProfile | null;
   hasUpdateAvailable?: boolean;
+  offlineSync?: OfflineSyncSnapshot;
 }
 
 export const TunerDisplay: React.FC<TunerDisplayProps> = ({
   isListening,
   onToggleListening,
   pitchResult,
+  livePitchRef,
   settings,
   currentInstrument,
   selectedStringId,
+  autoStringId = null,
   onSelectString,
   tunedStringIds,
   onPlayStringReference,
@@ -54,7 +78,6 @@ export const TunerDisplay: React.FC<TunerDisplayProps> = ({
   onOpenTemperamentSheet,
   onOpenTranspositionSheet,
   onOpenToneGenSheet,
-  onOpenJournalSheet,
   onOpenChordLibrary,
   onOpenChordChart,
   onOpenScaleLibrary,
@@ -66,21 +89,26 @@ export const TunerDisplay: React.FC<TunerDisplayProps> = ({
   hasMicPermissionError,
   onSimulateSound,
   selectedCapoFret,
-  mediaStream,
   googleUser = null,
-  hasUpdateAvailable = false
+  hasUpdateAvailable = false,
+  offlineSync
 }) => {
   const [displayView, setDisplayView] = useState<'instrument' | 'gauge'>('instrument');
 
   const currentTemp = getTemperamentById(settings.temperamentId);
-  const activeRootLabel = settings.notation === 'solfege' 
-    ? SOLFEGE_MAP[settings.temperamentRoot] 
-    : settings.temperamentRoot;
+  const activeRootLabel =
+    settings.notation === 'solfege'
+      ? SOLFEGE_MAP[settings.temperamentRoot]
+      : settings.temperamentRoot;
 
-  const activeTransInst = TRANSPOSING_INSTRUMENTS.find(i => i.id === settings.transpositionInstrumentId) || TRANSPOSING_INSTRUMENTS[0];
+  const activeTransInst =
+    TRANSPOSING_INSTRUMENTS.find((i) => i.id === settings.transpositionInstrumentId) ||
+    TRANSPOSING_INSTRUMENTS[0];
   const hasTransposition = activeTransInst.semitonesFromConcert !== 0 || selectedCapoFret > 0;
 
   const isActive = isListening && pitchResult !== null && pitchResult.frequency > 0;
+  const pendingCount = offlineSync?.pendingCount || 0;
+  const isOnline = offlineSync?.isOnline ?? true;
 
   return (
     <div className="flex flex-col min-h-[calc(100vh-4rem)] max-w-lg md:max-w-2xl mx-auto w-full px-3 sm:px-5 pt-safe-header pb-24">
@@ -107,7 +135,6 @@ export const TunerDisplay: React.FC<TunerDisplayProps> = ({
 
         {/* Header Right Actions (Compact on mobile, expanded on tablet/desktop) */}
         <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
-          {/* Studio Recording & Chord Detection button (tablet/desktop; mobile uses bottom bar) */}
           <button
             onClick={onOpenStudio}
             className="hidden sm:flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 active:scale-95 text-rose-300 border border-rose-500/30 text-xs font-semibold transition-all min-h-[36px]"
@@ -117,7 +144,6 @@ export const TunerDisplay: React.FC<TunerDisplayProps> = ({
             <span>Studio</span>
           </button>
 
-          {/* Mode Accords button (tablet/desktop; mobile uses bottom bar) */}
           <button
             onClick={onOpenChordLibrary}
             className="hidden sm:flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-amber-500/10 hover:bg-amber-500/20 active:scale-95 text-amber-300 border border-amber-500/30 text-xs font-semibold transition-all min-h-[36px]"
@@ -127,7 +153,6 @@ export const TunerDisplay: React.FC<TunerDisplayProps> = ({
             <span>Accords</span>
           </button>
 
-          {/* Mode Chart avec tous les accords (tablet/desktop; mobile uses bottom bar) */}
           <button
             onClick={onOpenChordChart || onOpenScaleLibrary}
             className="hidden md:flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-purple-500/10 hover:bg-purple-500/20 active:scale-95 text-purple-300 border border-purple-500/30 text-xs font-semibold transition-all min-h-[36px]"
@@ -137,7 +162,6 @@ export const TunerDisplay: React.FC<TunerDisplayProps> = ({
             <span>Chart</span>
           </button>
 
-          {/* Quick Diapason Tone Generator Button */}
           <button
             onClick={onOpenToneGenSheet}
             className="min-h-[36px] min-w-[36px] rounded-xl flex items-center justify-center text-neutral-400 hover:text-sky-300 hover:bg-neutral-800/80 transition-colors"
@@ -147,7 +171,6 @@ export const TunerDisplay: React.FC<TunerDisplayProps> = ({
             <Radio className="w-4 h-4" />
           </button>
 
-          {/* Quick Metronome Button */}
           <button
             onClick={onOpenMetronome}
             className="min-h-[36px] px-2 rounded-xl flex items-center justify-center gap-1 text-neutral-400 hover:text-amber-300 hover:bg-neutral-800/80 transition-colors"
@@ -158,24 +181,36 @@ export const TunerDisplay: React.FC<TunerDisplayProps> = ({
             <span className="text-[11px] font-mono font-bold hidden sm:inline text-amber-300">BPM</span>
           </button>
 
-          {/* Google Account / Drive Sync indicator button */}
+          {/* Google Account / Offline / Drive Sync indicator button */}
           <button
             onClick={onOpenSettings}
-            className={`min-h-[36px] px-2 rounded-xl flex items-center justify-center gap-1 border transition-colors ${
-              googleUser
+            className={`relative min-h-[36px] px-2 rounded-xl flex items-center justify-center gap-1 border transition-colors ${
+              !isOnline
+                ? 'bg-amber-500/10 border-amber-500/30 text-amber-300'
+                : googleUser
                 ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
                 : 'bg-neutral-900 border-neutral-800 text-neutral-400 hover:text-white'
             }`}
-            title={googleUser ? `Connecté : ${googleUser.email || 'Google Drive'}` : 'Connexion Google & Mises à jour'}
+            title={
+              !isOnline
+                ? 'Mode hors-ligne (données locales actives)'
+                : googleUser
+                ? `Connecté : ${googleUser.email || 'Google Drive'}`
+                : 'Connexion Google Drive & Hors-ligne'
+            }
             aria-label="Compte Google"
           >
-            <Cloud className="w-3.5 h-3.5" />
+            {!isOnline ? <WifiOff className="w-3.5 h-3.5" /> : <Cloud className="w-3.5 h-3.5" />}
             <span className="text-[10px] font-bold hidden sm:inline">
-              {googleUser ? 'Drive' : 'Compte'}
+              {!isOnline ? 'Hors-ligne' : googleUser ? 'Drive' : 'Compte'}
             </span>
+            {pendingCount > 0 && (
+              <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-amber-500 text-neutral-950 text-[9px] font-black flex items-center justify-center">
+                {pendingCount > 9 ? '9+' : pendingCount}
+              </span>
+            )}
           </button>
 
-          {/* Settings button with optional GitHub update dot */}
           <button
             onClick={onOpenSettings}
             className="relative min-h-[36px] min-w-[36px] rounded-xl flex items-center justify-center text-neutral-400 hover:text-white hover:bg-neutral-800/80 transition-colors"
@@ -190,7 +225,38 @@ export const TunerDisplay: React.FC<TunerDisplayProps> = ({
         </div>
       </header>
 
-      {/* Quick Selectors Pill Strip (Instrument & Temperament & Transposition) */}
+      {/* Network & Offline Google Drive Sync Notification Strip (when pending edits exist) */}
+      {googleUser && pendingCount > 0 && (
+        <button
+          onClick={onOpenSettings}
+          className={`mb-2.5 px-3 py-1.5 rounded-xl border flex items-center justify-between text-[11px] transition-colors text-left ${
+            isOnline
+              ? 'bg-sky-950/40 border-sky-500/35 text-sky-200 hover:bg-sky-950/60'
+              : 'bg-amber-950/35 border-amber-500/30 text-amber-200'
+          }`}
+        >
+          <span className="flex items-center gap-1.5 truncate">
+            {isOnline ? (
+              <Wifi className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+            ) : (
+              <WifiOff className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+            )}
+            <span className="truncate">
+              {isOnline
+                ? `${offlineSync?.networkLabel || 'Connecté'} · ${pendingCount} ajout(s)/modif(s) prêts à synchroniser`
+                : `Hors-ligne · ${pendingCount} modif(s) sauvegardées localement`}
+            </span>
+          </span>
+          {isOnline && (
+            <span className="flex items-center gap-1 text-[10px] font-bold text-sky-300 shrink-0 ml-2">
+              <RefreshCw className="w-3 h-3" />
+              Synchroniser
+            </span>
+          )}
+        </button>
+      )}
+
+      {/* Quick Selectors Pill Strip (Instrument & Temperament) */}
       <div className="grid grid-cols-2 gap-2 mb-2.5">
         <button
           onClick={onOpenInstrumentSheet}
@@ -233,8 +299,8 @@ export const TunerDisplay: React.FC<TunerDisplayProps> = ({
           <div className="flex items-center gap-1.5">
             <ArrowLeftRight className="w-3.5 h-3.5 text-sky-400 shrink-0" />
             <span>
-              {selectedCapoFret > 0 
-                ? `Capodastre Case ${selectedCapoFret} (+${selectedCapoFret} demi-tons)` 
+              {selectedCapoFret > 0
+                ? `Capodastre Case ${selectedCapoFret} (+${selectedCapoFret} demi-tons)`
                 : `Transposition active : ${activeTransInst.name}`}
             </span>
           </div>
@@ -254,7 +320,7 @@ export const TunerDisplay: React.FC<TunerDisplayProps> = ({
           <div className="flex-1">
             <div className="font-bold text-rose-300">Accès microphone nécessaire</div>
             <p className="mt-0.5 text-neutral-300">
-              Veuillez autoriser l'accès au microphone dans votre navigateur pour détecter les vibrations de l'instrument.
+              Veuillez autoriser l&apos;accès au microphone dans votre navigateur ou sur votre mobile pour détecter l&apos;instrument en continu.
             </p>
             {onSimulateSound && (
               <button
@@ -307,9 +373,7 @@ export const TunerDisplay: React.FC<TunerDisplayProps> = ({
               <span>{isActive ? `${Math.round((pitchResult?.clarity ?? 0) * 100)}%` : 'Écoute'}</span>
             </div>
           ) : (
-            <div className="text-[11px] text-neutral-500 font-mono">
-              Micro arrêté
-            </div>
+            <div className="text-[11px] text-neutral-500 font-mono">Micro arrêté</div>
           )}
 
           {canSaveCurrentSession && (
@@ -326,14 +390,15 @@ export const TunerDisplay: React.FC<TunerDisplayProps> = ({
       </div>
 
       {displayView === 'instrument' ? (
-        /* VUE INSTRUMENT EN QUESTION AVEC CORDES EN TRAIN DE TUNER ET METER */
         <div className="w-full flex-1 flex flex-col justify-center my-1">
           <InteractiveInstrumentTuner
             currentInstrument={currentInstrument}
             pitchResult={pitchResult}
+            livePitchRef={livePitchRef}
             isListening={isListening}
             settings={settings}
             selectedStringId={selectedStringId}
+            autoStringId={autoStringId}
             onSelectString={onSelectString}
             tunedStringIds={tunedStringIds}
             onPlayStringReference={onPlayStringReference}
@@ -341,7 +406,6 @@ export const TunerDisplay: React.FC<TunerDisplayProps> = ({
           />
         </div>
       ) : (
-        /* VUE CADRAN AIGUILLE CLASSIQUE */
         <>
           <div className="relative flex-1 flex flex-col justify-center items-center py-2">
             {(settings.displayMode === 'needle' || settings.displayMode === 'both') && (
@@ -356,6 +420,9 @@ export const TunerDisplay: React.FC<TunerDisplayProps> = ({
                 frequency={pitchResult?.frequency ?? 0}
                 targetFrequency={pitchResult?.targetFrequency ?? 440}
                 notation={settings.notation}
+                trendCentsPerSec={pitchResult?.trendCentsPerSec ?? 0}
+                isHolding={pitchResult?.isHolding ?? false}
+                livePitchRef={livePitchRef}
               />
             )}
 
@@ -370,11 +437,11 @@ export const TunerDisplay: React.FC<TunerDisplayProps> = ({
             )}
           </div>
 
-          {/* String Selector (if instrument has strings) */}
           <div className="my-2">
             <StringSelector
               instrument={currentInstrument}
               selectedStringId={selectedStringId}
+              autoStringId={autoStringId}
               onSelectString={onSelectString}
               tunedStringIds={tunedStringIds}
               notation={settings.notation}
@@ -384,7 +451,7 @@ export const TunerDisplay: React.FC<TunerDisplayProps> = ({
         </>
       )}
 
-      {/* Primary Microphone CTA Button (Thumb Zone) */}
+      {/* Primary Microphone CTA Button */}
       <div className="mt-auto pt-2 flex flex-col items-center">
         <button
           onClick={onToggleListening}
@@ -398,18 +465,20 @@ export const TunerDisplay: React.FC<TunerDisplayProps> = ({
           {isListening ? (
             <>
               <MicOff className="w-5 h-5" />
-              <span>Arrêter l'écoute</span>
+              <span>Arrêter l&apos;écoute</span>
             </>
           ) : (
             <>
               <Mic className="w-5 h-5 animate-bounce" />
-              <span>Activer l'accordeur (Microphone)</span>
+              <span>Activer l&apos;accordeur (Microphone)</span>
             </>
           )}
         </button>
 
         <span className="text-[11px] text-neutral-500 mt-2 font-mono">
-          {isListening ? 'Faites sonner une corde ou jouez une note' : 'Appuyez pour lancer la détection acoustique'}
+          {isListening
+            ? 'Écoute continue ultra-sensible active'
+            : 'Appuyez pour lancer la détection acoustique'}
         </span>
       </div>
     </div>

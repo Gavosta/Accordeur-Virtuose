@@ -1,7 +1,9 @@
 /**
- * Persistent Storage for Music Sessions & Recorded Takes
- * Uses IndexedDB for audio Blobs and localStorage for metadata indexing.
+ * Persistent Offline-First Storage for Music Sessions & Recorded Audio Takes
+ * Uses IndexedDB for audio Blobs and localStorage for metadata & deletion tracking.
  */
+
+import { offlineSyncManager } from './offlineSyncManager';
 
 export interface RecordedChordEvent {
   timeSec: number;
@@ -25,9 +27,11 @@ export interface MusicSessionRecord {
 const DB_NAME = 'accordeur_virtuose_sessions_db';
 const STORE_NAME = 'audio_takes';
 const METADATA_KEY = 'accordeur_virtuose_sessions_meta';
+const DELETED_KEY = 'accordeur_virtuose_deleted_recordings_v1';
 
 class SessionRecorderDB {
   private db: IDBDatabase | null = null;
+  private listeners: Set<() => void> = new Set();
 
   private async openDB(): Promise<IDBDatabase> {
     if (this.db) return this.db;
@@ -72,6 +76,21 @@ class SessionRecorderDB {
     });
   }
 
+  public async getAllAudioTakeIds(): Promise<string[]> {
+    const db = await this.openDB();
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(STORE_NAME, 'readonly');
+        const store = tx.objectStore(STORE_NAME);
+        const req = store.getAllKeys();
+        req.onsuccess = () => resolve((req.result as string[]) || []);
+        req.onerror = () => resolve([]);
+      } catch {
+        resolve([]);
+      }
+    });
+  }
+
   public async deleteAudioTake(id: string): Promise<void> {
     const db = await this.openDB();
     return new Promise((resolve, reject) => {
@@ -93,11 +112,29 @@ class SessionRecorderDB {
     }
   }
 
+  public getDeletedRecordingIds(): string[] {
+    try {
+      const raw = localStorage.getItem(DELETED_KEY);
+      return raw ? JSON.parse(raw) : [];
+    } catch {
+      return [];
+    }
+  }
+
   public saveSessionMetadata(session: MusicSessionRecord): void {
     try {
       const current = this.getSessionsList();
-      const updated = [session, ...current.filter(s => s.id !== session.id)].slice(0, 30);
+      const updated = [session, ...current.filter((s) => s.id !== session.id)].slice(0, 50);
       localStorage.setItem(METADATA_KEY, JSON.stringify(updated));
+
+      const deleted = new Set(this.getDeletedRecordingIds());
+      if (deleted.has(session.id)) {
+        deleted.delete(session.id);
+        localStorage.setItem(DELETED_KEY, JSON.stringify(Array.from(deleted)));
+      }
+
+      offlineSyncManager.markLocalChange();
+      this.notify();
     } catch (e) {
       console.warn('Failed to save session metadata', e);
     }
@@ -106,12 +143,38 @@ class SessionRecorderDB {
   public deleteSession(id: string): void {
     try {
       const current = this.getSessionsList();
-      const updated = current.filter(s => s.id !== id);
+      const updated = current.filter((s) => s.id !== id);
       localStorage.setItem(METADATA_KEY, JSON.stringify(updated));
+
+      const deleted = new Set(this.getDeletedRecordingIds());
+      deleted.add(id);
+      localStorage.setItem(DELETED_KEY, JSON.stringify(Array.from(deleted)));
+
       this.deleteAudioTake(id).catch(() => {});
+      offlineSyncManager.markLocalChange();
+      this.notify();
     } catch (e) {
       console.warn('Failed to delete session', e);
     }
+  }
+
+  public replaceAllMetadata(records: MusicSessionRecord[], deletedIds: string[]): void {
+    try {
+      localStorage.setItem(METADATA_KEY, JSON.stringify(records.slice(0, 50)));
+      localStorage.setItem(DELETED_KEY, JSON.stringify(deletedIds));
+      this.notify();
+    } catch (e) {
+      console.warn('Failed to update merged recordings metadata', e);
+    }
+  }
+
+  public subscribe(fn: () => void): () => void {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+
+  private notify(): void {
+    this.listeners.forEach((fn) => fn());
   }
 }
 

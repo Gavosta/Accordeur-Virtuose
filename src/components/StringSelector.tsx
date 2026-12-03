@@ -6,6 +6,7 @@ import { Volume2 } from 'lucide-react';
 interface StringSelectorProps {
   instrument: InstrumentPreset;
   selectedStringId: string | null; // null means 'AUTO'
+  autoStringId?: string | null; // string currently recognised in AUTO mode
   onSelectString: (stringId: string | null) => void;
   tunedStringIds: Set<string>;
   notation: NotationSystem;
@@ -15,6 +16,7 @@ interface StringSelectorProps {
 export const StringSelector: React.FC<StringSelectorProps> = ({
   instrument,
   selectedStringId,
+  autoStringId = null,
   onSelectString,
   tunedStringIds,
   notation,
@@ -55,6 +57,7 @@ export const StringSelector: React.FC<StringSelectorProps> = ({
       <div className="flex items-center gap-1.5 overflow-x-auto pb-1 no-scrollbar justify-start sm:justify-center px-1">
         {instrument.strings.map((str, idx) => {
           const isSelected = selectedStringId === str.id;
+          const isAutoActive = selectedStringId === null && autoStringId === str.id;
           const isTuned = tunedStringIds.has(str.id);
           const noteLabel = notation === 'solfege' ? SOLFEGE_MAP[str.note as NoteName] || str.note : str.note;
 
@@ -66,7 +69,7 @@ export const StringSelector: React.FC<StringSelectorProps> = ({
               <button
                 onClick={() => onSelectString(isSelected ? null : str.id)}
                 className={`w-full min-h-[52px] rounded-xl flex flex-col items-center justify-center p-1.5 transition-all relative border ${
-                  isSelected
+                  isSelected || isAutoActive
                     ? 'bg-emerald-950/60 border-emerald-500 text-white shadow-[0_0_12px_rgba(16,185,129,0.3)] ring-1 ring-emerald-500/50'
                     : isTuned
                     ? 'bg-neutral-900/90 border-emerald-600/50 text-emerald-300'

@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { PitchDetectionResult } from '../types/tuner';
 
 interface NeedleGaugeProps {
   cents: number;
@@ -11,11 +12,13 @@ interface NeedleGaugeProps {
   frequency: number;
   targetFrequency: number;
   notation: 'solfege' | 'international';
+  trendCentsPerSec?: number;
+  isHolding?: boolean;
+  livePitchRef?: React.MutableRefObject<PitchDetectionResult | null>;
 }
 
 export const NeedleGauge: React.FC<NeedleGaugeProps> = ({
   cents,
-  inTune,
   tolerance,
   isActive,
   noteName,
@@ -23,9 +26,12 @@ export const NeedleGauge: React.FC<NeedleGaugeProps> = ({
   solfege,
   frequency,
   targetFrequency,
-  notation
+  notation,
+  trendCentsPerSec = 0,
+  isHolding: engineHolding = false,
+  livePitchRef
 }) => {
-  // Visual persistence state: retains last valid note and angle during string decay
+  // Visual persistence state: retains last valid note for 1.6s during string decay
   const [visualCents, setVisualCents] = useState<number>(0);
   const [visualNote, setVisualNote] = useState({
     name: noteName,
@@ -36,6 +42,12 @@ export const NeedleGauge: React.FC<NeedleGaugeProps> = ({
   });
   const [isHolding, setIsHolding] = useState<boolean>(false);
   const holdTimeoutRef = useRef<number | null>(null);
+
+  // Direct SVG needle ref for 60fps zero-lag rotation without React re-renders
+  const needleGroupRef = useRef<SVGGElement | null>(null);
+  const currentAngleRef = useRef<number>(0);
+  const targetCentsRef = useRef<number>(0);
+  const effectiveActiveRef = useRef<boolean>(false);
 
   useEffect(() => {
     if (isActive) {
@@ -51,56 +63,140 @@ export const NeedleGauge: React.FC<NeedleGaugeProps> = ({
         freq: frequency,
         target: targetFrequency
       });
-      setIsHolding(false);
-    } else {
-      // If signal drops below threshold, hold the needle for 850ms so adjustments remain constant
-      if (!isHolding && visualNote.freq > 0) {
-        setIsHolding(true);
-        holdTimeoutRef.current = window.setTimeout(() => {
-          setIsHolding(false);
-          setVisualCents(0);
-        }, 850);
-      }
+      setIsHolding(engineHolding);
+    } else if (!isHolding && visualNote.freq > 0) {
+      setIsHolding(true);
+      holdTimeoutRef.current = window.setTimeout(() => {
+        setIsHolding(false);
+        setVisualCents(0);
+      }, 1600);
     }
-  }, [isActive, cents, noteName, octave, solfege, frequency, targetFrequency]);
+  }, [isActive, cents, noteName, octave, solfege, frequency, targetFrequency, engineHolding]);
+
+  useEffect(() => {
+    return () => {
+      if (holdTimeoutRef.current) {
+        clearTimeout(holdTimeoutRef.current);
+      }
+    };
+  }, []);
 
   const effectiveActive = isActive || isHolding;
   const currentCents = effectiveActive ? (isActive ? cents : visualCents) : 0;
   const currentInTune = Math.abs(currentCents) <= tolerance && effectiveActive;
 
-  // Clamp cents for needle angle (-50 to +50 cents maps to -48deg to +48deg)
-  const clampedCents = Math.max(-50, Math.min(50, currentCents));
-  const angle = (clampedCents / 50) * 48;
+  targetCentsRef.current = currentCents;
+  effectiveActiveRef.current = effectiveActive;
 
-  const displayTitle = notation === 'solfege' 
-    ? (isActive ? solfege : visualNote.solfege) 
+  // Dedicated 60fps needle glide loop (zero CSS lag, zero React re-render overhead)
+  useEffect(() => {
+    let rafId = 0;
+
+    const animateNeedle = () => {
+      rafId = requestAnimationFrame(animateNeedle);
+      const liveCents = livePitchRef?.current && isActive
+        ? livePitchRef.current.cents
+        : targetCentsRef.current;
+
+      const clamped = effectiveActiveRef.current
+        ? Math.max(-50, Math.min(50, liveCents))
+        : 0;
+      const targetAngle = (clamped / 50) * 48;
+
+      const diff = targetAngle - currentAngleRef.current;
+      // Snappy yet silky smooth interpolation (instantaneous response with zero stutter)
+      currentAngleRef.current += Math.abs(diff) < 0.04 ? diff : diff * 0.42;
+
+      if (needleGroupRef.current) {
+        needleGroupRef.current.style.transform = `rotate(${currentAngleRef.current.toFixed(2)}deg)`;
+      }
+    };
+
+    rafId = requestAnimationFrame(animateNeedle);
+    return () => cancelAnimationFrame(rafId);
+  }, [livePitchRef, isActive]);
+
+  const displayTitle = notation === 'solfege'
+    ? (isActive ? solfege : visualNote.solfege)
     : (isActive ? noteName : visualNote.name);
-    
-  const secondaryTitle = notation === 'solfege' 
-    ? (isActive ? noteName : visualNote.name) 
+
+  const secondaryTitle = notation === 'solfege'
+    ? (isActive ? noteName : visualNote.name)
     : (isActive ? solfege : visualNote.solfege);
 
   const displayOctave = isActive ? octave : visualNote.octave;
   const displayFreq = isActive ? frequency : visualNote.freq;
   const displayTarget = isActive ? targetFrequency : visualNote.target;
 
-  // Status message
-  let statusText = 'En attente de son...';
+  // Direction state: where pitch sits AND where pitch is currently moving
+  const isFlat = effectiveActive && currentCents < -tolerance;
+  const isSharp = effectiveActive && currentCents > tolerance;
+  const movingUp = isActive && trendCentsPerSec > 4;
+  const movingDown = isActive && trendCentsPerSec < -4;
+
+  let statusText = 'Écoute continue... jouez une note';
   if (effectiveActive) {
     if (currentInTune) {
       statusText = 'PARFAITEMENT ACCORDÉ';
-    } else if (currentCents < -tolerance) {
-      statusText = `TROP BAS (${Math.round(currentCents)} ¢)`;
-    } else if (currentCents > tolerance) {
-      statusText = `TROP HAUT (+${Math.round(currentCents)} ¢)`;
+    } else if (isFlat) {
+      statusText = `TROP BAS (${Math.round(currentCents)} ¢) · MONTER ↑`;
+    } else if (isSharp) {
+      statusText = `TROP HAUT (+${Math.round(currentCents)} ¢) · DESCENDRE ↓`;
     }
   }
 
-  // Ticks for curved gauge
+  let movementLabel = '● Tonalité stable';
+  let movementClass = 'text-neutral-400 border-neutral-800 bg-neutral-900/80';
+  if (!effectiveActive) {
+    movementLabel = 'Micro prêt · Écoute continue';
+  } else if (movingUp) {
+    movementLabel = '↑ Tonalité monte';
+    movementClass = 'text-amber-300 border-amber-500/40 bg-amber-950/50';
+  } else if (movingDown) {
+    movementLabel = '↓ Tonalité descend';
+    movementClass = 'text-sky-300 border-sky-500/40 bg-sky-950/50';
+  } else if (currentInTune) {
+    movementLabel = '✓ Justesse verrouillée';
+    movementClass = 'text-emerald-300 border-emerald-500/40 bg-emerald-950/50';
+  }
+
   const ticks = [-50, -40, -30, -20, -10, 0, 10, 20, 30, 40, 50];
 
   return (
     <div className="relative w-full max-w-sm mx-auto flex flex-col items-center select-none">
+      {/* Live Left / Center / Right Direction Cues above the Gauge */}
+      <div className="w-full flex items-center justify-between px-3 mb-1 text-[10px] font-mono font-bold tracking-wide">
+        <span
+          className={`px-2 py-0.5 rounded-full border transition-all ${
+            isFlat
+              ? 'bg-amber-500/20 text-amber-300 border-amber-500/50 shadow-[0_0_10px_rgba(245,158,11,0.3)]'
+              : 'bg-neutral-900/50 text-neutral-600 border-neutral-800/60'
+          }`}
+        >
+          ◄ TENDRE ↑
+        </span>
+
+        <span
+          className={`px-2 py-0.5 rounded-full border transition-all ${
+            currentInTune
+              ? 'bg-emerald-500/25 text-emerald-300 border-emerald-400/60 shadow-[0_0_12px_rgba(52,211,153,0.4)]'
+              : 'bg-neutral-900/50 text-neutral-600 border-neutral-800/60'
+          }`}
+        >
+          ✓ JUSTE
+        </span>
+
+        <span
+          className={`px-2 py-0.5 rounded-full border transition-all ${
+            isSharp
+              ? 'bg-sky-500/20 text-sky-300 border-sky-500/50 shadow-[0_0_10px_rgba(56,189,248,0.3)]'
+              : 'bg-neutral-900/50 text-neutral-600 border-neutral-800/60'
+          }`}
+        >
+          DÉTENDRE ↓ ►
+        </span>
+      </div>
+
       {/* Upper Gauge Arc SVG */}
       <div className="relative w-full aspect-[2/1] overflow-hidden flex items-end justify-center">
         <svg
@@ -113,14 +209,14 @@ export const NeedleGauge: React.FC<NeedleGaugeProps> = ({
               <feGaussianBlur stdDeviation="4" result="blur" />
               <feComposite in="SourceGraphic" in2="blur" operator="over" />
             </filter>
-            
+
             <linearGradient id="arcGrad" x1="0%" y1="0%" x2="100%" y2="0%">
-              <stop offset="0%" stopColor="#f59e0b" stopOpacity="0.3" />
-              <stop offset="35%" stopColor="#f59e0b" stopOpacity="0.8" />
+              <stop offset="0%" stopColor="#f59e0b" stopOpacity="0.35" />
+              <stop offset="35%" stopColor="#f59e0b" stopOpacity="0.85" />
               <stop offset="48%" stopColor="#10b981" />
               <stop offset="52%" stopColor="#10b981" />
-              <stop offset="65%" stopColor="#38bdf8" stopOpacity="0.8" />
-              <stop offset="100%" stopColor="#38bdf8" stopOpacity="0.3" />
+              <stop offset="65%" stopColor="#38bdf8" stopOpacity="0.85" />
+              <stop offset="100%" stopColor="#38bdf8" stopOpacity="0.35" />
             </linearGradient>
           </defs>
 
@@ -140,7 +236,7 @@ export const NeedleGauge: React.FC<NeedleGaugeProps> = ({
             stroke="url(#arcGrad)"
             strokeWidth="6"
             strokeLinecap="round"
-            opacity="0.85"
+            opacity="0.9"
           />
 
           {/* Center in-tune target zone */}
@@ -188,8 +284,8 @@ export const NeedleGauge: React.FC<NeedleGaugeProps> = ({
                     y={yt + 4}
                     textAnchor="middle"
                     fill={tickVal === 0 ? (currentInTune ? '#34d399' : '#10b981') : '#737373'}
-                    fontSize={tickVal === 0 ? "11" : "9"}
-                    fontWeight={tickVal === 0 ? "bold" : "normal"}
+                    fontSize={tickVal === 0 ? '11' : '9'}
+                    fontWeight={tickVal === 0 ? 'bold' : 'normal'}
                     fontFamily="monospace"
                   >
                     {tickVal === 0 ? '0' : tickVal > 0 ? `+${tickVal}` : tickVal}
@@ -199,12 +295,12 @@ export const NeedleGauge: React.FC<NeedleGaugeProps> = ({
             );
           })}
 
-          {/* Tuner Needle with Ultra-Sensitive Responsive Transition */}
+          {/* 60fps Zero-Lag Hardware-Composited Needle */}
           <g
+            ref={needleGroupRef}
             style={{
               transformOrigin: '150px 140px',
-              transform: `rotate(${effectiveActive ? angle : 0}deg)`,
-              transition: 'transform 0.045s ease-out'
+              willChange: 'transform'
             }}
           >
             {/* Needle shadow */}
@@ -223,8 +319,16 @@ export const NeedleGauge: React.FC<NeedleGaugeProps> = ({
               y1="140"
               x2="150"
               y2="16"
-              stroke={currentInTune ? '#34d399' : effectiveActive ? '#ffffff' : '#737373'}
-              strokeWidth="2.5"
+              stroke={
+                currentInTune
+                  ? '#34d399'
+                  : effectiveActive
+                  ? isFlat
+                    ? '#fbbf24'
+                    : '#38bdf8'
+                  : '#737373'
+              }
+              strokeWidth="2.8"
               strokeLinecap="round"
               filter={currentInTune ? 'url(#emeraldGlow)' : undefined}
             />
@@ -232,8 +336,16 @@ export const NeedleGauge: React.FC<NeedleGaugeProps> = ({
             <circle
               cx="150"
               cy="16"
-              r="3.5"
-              fill={currentInTune ? '#34d399' : effectiveActive ? '#ffffff' : '#737373'}
+              r="3.8"
+              fill={
+                currentInTune
+                  ? '#34d399'
+                  : effectiveActive
+                  ? isFlat
+                    ? '#fbbf24'
+                    : '#38bdf8'
+                  : '#737373'
+              }
             />
           </g>
 
@@ -289,7 +401,10 @@ export const NeedleGauge: React.FC<NeedleGaugeProps> = ({
         <div className="flex items-center gap-2 mt-1 text-xs text-neutral-400 font-mono">
           {effectiveActive && displayFreq > 0 && (
             <>
-              <span className="text-neutral-300 font-medium">{secondaryTitle}{displayOctave}</span>
+              <span className="text-neutral-300 font-medium">
+                {secondaryTitle}
+                {displayOctave}
+              </span>
               <span>·</span>
               <span className="tabular-nums text-neutral-200">{displayFreq.toFixed(1)} Hz</span>
               <span>·</span>
@@ -298,25 +413,37 @@ export const NeedleGauge: React.FC<NeedleGaugeProps> = ({
           )}
         </div>
 
-        {/* Cent Deviation & Status Banner */}
-        <div className="mt-3">
+        {/* Cent Deviation & Live Pitch Direction Badges */}
+        <div className="mt-3 flex flex-col items-center gap-1.5">
           <div
-            className={`px-3 py-1 rounded-full text-xs transition-all duration-150 border ${
+            className={`px-3 py-1 rounded-full text-xs transition-all duration-100 border ${
               !effectiveActive
                 ? 'bg-neutral-900 border-neutral-800 text-neutral-500'
                 : currentInTune
                 ? 'bg-emerald-950/80 border-emerald-500/50 text-emerald-300 shadow-[0_0_14px_rgba(16,185,129,0.3)]'
-                : currentCents < -tolerance
+                : isFlat
                 ? 'bg-amber-950/50 border-amber-500/40 text-amber-300'
                 : 'bg-sky-950/50 border-sky-500/40 text-sky-300'
             }`}
           >
             <div className="flex items-center gap-2">
-              <span className="font-mono font-bold text-sm">
-                {effectiveActive ? (currentCents > 0 ? `+${currentCents.toFixed(1)}` : currentCents.toFixed(1)) : '0.0'} ¢
+              <span className="font-mono font-bold text-sm tabular-nums">
+                {effectiveActive
+                  ? currentCents > 0
+                    ? `+${currentCents.toFixed(1)}`
+                    : currentCents.toFixed(1)
+                  : '0.0'}{' '}
+                ¢
               </span>
               <span className="text-[11px] uppercase tracking-wider">{statusText}</span>
             </div>
+          </div>
+
+          {/* Live Pitch Movement Trend Badge (shows which direction pitch is currently moving) */}
+          <div
+            className={`px-2.5 py-0.5 rounded-full text-[11px] font-mono font-semibold border transition-colors ${movementClass}`}
+          >
+            {movementLabel}
           </div>
         </div>
       </div>

@@ -12110,8 +12110,243 @@ E|-----------------------|-----------------------|`
 	}
 ];
 //#endregion
+//#region src/utils/offlineSyncManager.ts
+/**
+* Offline-First Network & Pending Sync Tracker
+*
+* - Monitors browser/mobile connectivity (Wi-Fi, Mobile Data, Offline)
+* - Tracks pending local modifications (tabs, lyrics, recordings, tunings, sessions, settings)
+*   so everything works 100% offline and prompts/syncs as soon as Wi-Fi or mobile data reconnects.
+*/
+var PENDING_COUNT_KEY = "accordeur_virtuose_pending_sync_count_v1";
+var LAST_SYNCED_KEY = "accordeur_virtuose_last_drive_sync_v1";
+function detectNetworkState() {
+	if (!(typeof navigator !== "undefined" ? navigator.onLine : true)) return {
+		isOnline: false,
+		networkMode: "offline",
+		networkLabel: "Hors-ligne (local)"
+	};
+	const conn = navigator.connection;
+	if (conn?.type === "wifi" || conn?.type === "ethernet") return {
+		isOnline: true,
+		networkMode: "wifi",
+		networkLabel: "Wi-Fi connecté"
+	};
+	if (conn?.type === "cellular") return {
+		isOnline: true,
+		networkMode: "cellular",
+		networkLabel: `Données mobiles${conn.effectiveType ? ` (${conn.effectiveType.toUpperCase()})` : ""}`
+	};
+	return {
+		isOnline: true,
+		networkMode: "online",
+		networkLabel: "Wi-Fi / Mobile connecté"
+	};
+}
+var OfflineSyncManager = class {
+	constructor() {
+		this.listeners = /* @__PURE__ */ new Set();
+		this.pendingCount = 0;
+		this.lastSyncedAt = null;
+		this.suppressed = false;
+		try {
+			const rawPending = localStorage.getItem(PENDING_COUNT_KEY);
+			if (rawPending) this.pendingCount = Math.max(0, parseInt(rawPending, 10) || 0);
+			this.lastSyncedAt = localStorage.getItem(LAST_SYNCED_KEY);
+		} catch {}
+		if (typeof window !== "undefined") {
+			const handleNetChange = () => this.notify();
+			window.addEventListener("online", handleNetChange);
+			window.addEventListener("offline", handleNetChange);
+			document.addEventListener("visibilitychange", () => {
+				if (document.visibilityState === "visible") handleNetChange();
+			});
+			navigator.connection?.addEventListener?.("change", handleNetChange);
+		}
+	}
+	getSnapshot() {
+		return {
+			...detectNetworkState(),
+			pendingCount: this.pendingCount,
+			lastSyncedAt: this.lastSyncedAt
+		};
+	}
+	/**
+	* Suppress dirty tracking during initial hydration or cloud restore
+	*/
+	runWithoutDirtyTracking(fn) {
+		this.suppressed = true;
+		try {
+			return fn();
+		} finally {
+			this.suppressed = false;
+		}
+	}
+	markLocalChange() {
+		if (this.suppressed) return;
+		this.pendingCount += 1;
+		try {
+			localStorage.setItem(PENDING_COUNT_KEY, String(this.pendingCount));
+		} catch {}
+		this.notify();
+	}
+	markSynced(isoDate) {
+		this.pendingCount = 0;
+		this.lastSyncedAt = isoDate || (/* @__PURE__ */ new Date()).toISOString();
+		try {
+			localStorage.setItem(PENDING_COUNT_KEY, "0");
+			localStorage.setItem(LAST_SYNCED_KEY, this.lastSyncedAt);
+		} catch {}
+		this.notify();
+	}
+	subscribe(fn) {
+		this.listeners.add(fn);
+		return () => this.listeners.delete(fn);
+	}
+	notify() {
+		const snap = this.getSnapshot();
+		this.listeners.forEach((fn) => fn(snap));
+	}
+};
+var offlineSyncManager = new OfflineSyncManager();
+//#endregion
+//#region src/utils/sessionRecorderStorage.ts
+/**
+* Persistent Offline-First Storage for Music Sessions & Recorded Audio Takes
+* Uses IndexedDB for audio Blobs and localStorage for metadata & deletion tracking.
+*/
+var DB_NAME$3 = "accordeur_virtuose_sessions_db";
+var STORE_NAME$1 = "audio_takes";
+var METADATA_KEY = "accordeur_virtuose_sessions_meta";
+var DELETED_KEY = "accordeur_virtuose_deleted_recordings_v1";
+var SessionRecorderDB = class {
+	constructor() {
+		this.db = null;
+		this.listeners = /* @__PURE__ */ new Set();
+	}
+	async openDB() {
+		if (this.db) return this.db;
+		return new Promise((resolve, reject) => {
+			const request = indexedDB.open(DB_NAME$3, 1);
+			request.onupgradeneeded = () => {
+				const db = request.result;
+				if (!db.objectStoreNames.contains(STORE_NAME$1)) db.createObjectStore(STORE_NAME$1, { keyPath: "id" });
+			};
+			request.onsuccess = () => {
+				this.db = request.result;
+				resolve(this.db);
+			};
+			request.onerror = () => reject(request.error);
+		});
+	}
+	async saveAudioTake(id, blob) {
+		const db = await this.openDB();
+		return new Promise((resolve, reject) => {
+			const req = db.transaction(STORE_NAME$1, "readwrite").objectStore(STORE_NAME$1).put({
+				id,
+				blob,
+				createdAt: Date.now()
+			});
+			req.onsuccess = () => resolve();
+			req.onerror = () => reject(req.error);
+		});
+	}
+	async getAudioTake(id) {
+		const db = await this.openDB();
+		return new Promise((resolve, reject) => {
+			const req = db.transaction(STORE_NAME$1, "readonly").objectStore(STORE_NAME$1).get(id);
+			req.onsuccess = () => {
+				resolve(req.result ? req.result.blob : null);
+			};
+			req.onerror = () => reject(req.error);
+		});
+	}
+	async getAllAudioTakeIds() {
+		const db = await this.openDB();
+		return new Promise((resolve) => {
+			try {
+				const req = db.transaction(STORE_NAME$1, "readonly").objectStore(STORE_NAME$1).getAllKeys();
+				req.onsuccess = () => resolve(req.result || []);
+				req.onerror = () => resolve([]);
+			} catch {
+				resolve([]);
+			}
+		});
+	}
+	async deleteAudioTake(id) {
+		const db = await this.openDB();
+		return new Promise((resolve, reject) => {
+			const req = db.transaction(STORE_NAME$1, "readwrite").objectStore(STORE_NAME$1).delete(id);
+			req.onsuccess = () => resolve();
+			req.onerror = () => reject(req.error);
+		});
+	}
+	getSessionsList() {
+		try {
+			const raw = localStorage.getItem(METADATA_KEY);
+			return raw ? JSON.parse(raw) : [];
+		} catch {
+			return [];
+		}
+	}
+	getDeletedRecordingIds() {
+		try {
+			const raw = localStorage.getItem(DELETED_KEY);
+			return raw ? JSON.parse(raw) : [];
+		} catch {
+			return [];
+		}
+	}
+	saveSessionMetadata(session) {
+		try {
+			const updated = [session, ...this.getSessionsList().filter((s) => s.id !== session.id)].slice(0, 50);
+			localStorage.setItem(METADATA_KEY, JSON.stringify(updated));
+			const deleted = new Set(this.getDeletedRecordingIds());
+			if (deleted.has(session.id)) {
+				deleted.delete(session.id);
+				localStorage.setItem(DELETED_KEY, JSON.stringify(Array.from(deleted)));
+			}
+			offlineSyncManager.markLocalChange();
+			this.notify();
+		} catch (e) {
+			console.warn("Failed to save session metadata", e);
+		}
+	}
+	deleteSession(id) {
+		try {
+			const updated = this.getSessionsList().filter((s) => s.id !== id);
+			localStorage.setItem(METADATA_KEY, JSON.stringify(updated));
+			const deleted = new Set(this.getDeletedRecordingIds());
+			deleted.add(id);
+			localStorage.setItem(DELETED_KEY, JSON.stringify(Array.from(deleted)));
+			this.deleteAudioTake(id).catch(() => {});
+			offlineSyncManager.markLocalChange();
+			this.notify();
+		} catch (e) {
+			console.warn("Failed to delete session", e);
+		}
+	}
+	replaceAllMetadata(records, deletedIds) {
+		try {
+			localStorage.setItem(METADATA_KEY, JSON.stringify(records.slice(0, 50)));
+			localStorage.setItem(DELETED_KEY, JSON.stringify(deletedIds));
+			this.notify();
+		} catch (e) {
+			console.warn("Failed to update merged recordings metadata", e);
+		}
+	}
+	subscribe(fn) {
+		this.listeners.add(fn);
+		return () => this.listeners.delete(fn);
+	}
+	notify() {
+		this.listeners.forEach((fn) => fn());
+	}
+};
+var sessionRecorderDB = new SessionRecorderDB();
+//#endregion
 //#region src/utils/tunerDatabase.ts
-var DB_NAME$3 = "AccordeurVirtuose_DB";
+var DB_NAME$2 = "AccordeurVirtuose_DB";
 var DB_VERSION$2 = 3;
 var STORE_SESSIONS = "tuning_sessions";
 var STORE_INSTRUMENTS = "custom_instruments";
@@ -12164,7 +12399,7 @@ var TunerDatabase = class {
 				reject(/* @__PURE__ */ new Error("IndexedDB not supported"));
 				return;
 			}
-			const request = indexedDB.open(DB_NAME$3, DB_VERSION$2);
+			const request = indexedDB.open(DB_NAME$2, DB_VERSION$2);
 			request.onupgradeneeded = (event) => {
 				const db = event.target.result;
 				if (!db.objectStoreNames.contains(STORE_SESSIONS)) {
@@ -12273,11 +12508,12 @@ var TunerDatabase = class {
 	async saveSession(session) {
 		const newRecord = {
 			...session,
-			id: `session_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
-			timestamp: Date.now()
+			id: session.id || `session_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+			timestamp: session.timestamp ?? Date.now()
 		};
 		this.sessionsCache = [newRecord, ...this.sessionsCache];
 		this.persistCacheToLocalStorage();
+		if (!String(session.id || "").startsWith("seed-")) offlineSyncManager.markLocalChange();
 		this.notifyListeners();
 		if (this.db) try {
 			this.db.transaction(STORE_SESSIONS, "readwrite").objectStore(STORE_SESSIONS).put(newRecord);
@@ -12289,6 +12525,7 @@ var TunerDatabase = class {
 	async deleteSession(id) {
 		this.sessionsCache = this.sessionsCache.filter((s) => s.id !== id);
 		this.persistCacheToLocalStorage();
+		offlineSyncManager.markLocalChange();
 		this.notifyListeners();
 		if (this.db) try {
 			this.db.transaction(STORE_SESSIONS, "readwrite").objectStore(STORE_SESSIONS).delete(id);
@@ -12297,6 +12534,7 @@ var TunerDatabase = class {
 	async clearSessions() {
 		this.sessionsCache = [];
 		this.persistCacheToLocalStorage();
+		offlineSyncManager.markLocalChange();
 		this.notifyListeners();
 		if (this.db) try {
 			this.db.transaction(STORE_SESSIONS, "readwrite").objectStore(STORE_SESSIONS).clear();
@@ -12312,6 +12550,7 @@ var TunerDatabase = class {
 		else list.push(preset);
 		this.instrumentsCache = list;
 		this.persistCacheToLocalStorage();
+		offlineSyncManager.markLocalChange();
 		this.notifyListeners();
 		if (this.db) try {
 			this.db.transaction(STORE_INSTRUMENTS, "readwrite").objectStore(STORE_INSTRUMENTS).put(preset);
@@ -12320,6 +12559,7 @@ var TunerDatabase = class {
 	async deleteCustomInstrument(id) {
 		this.instrumentsCache = this.instrumentsCache.filter((item) => item.id !== id);
 		this.persistCacheToLocalStorage();
+		offlineSyncManager.markLocalChange();
 		this.notifyListeners();
 		if (this.db) try {
 			this.db.transaction(STORE_INSTRUMENTS, "readwrite").objectStore(STORE_INSTRUMENTS).delete(id);
@@ -12364,6 +12604,7 @@ var TunerDatabase = class {
 			} catch {}
 		}
 		this.persistCacheToLocalStorage();
+		offlineSyncManager.markLocalChange();
 		this.notifyListeners();
 		if (this.db) try {
 			this.db.transaction(STORE_SONGS, "readwrite").objectStore(STORE_SONGS).put(songRecord);
@@ -12383,6 +12624,7 @@ var TunerDatabase = class {
 		this.songsCache = this.songsCache.filter((s) => s.id !== id);
 		if (this.songsCache.length === 0) this.songsCache = PRELOADED_SONGS.filter((ps) => !this.deletedSongIds.has(ps.id));
 		this.persistCacheToLocalStorage();
+		offlineSyncManager.markLocalChange();
 		this.notifyListeners();
 		if (this.db) try {
 			this.db.transaction(STORE_SONGS, "readwrite").objectStore(STORE_SONGS).delete(id);
@@ -12509,9 +12751,9 @@ var TunerDatabase = class {
 		};
 	}
 	/**
-	* Export full user payload for Google Drive cloud sync
+	* Export full user payload for Google Drive cloud sync (tabs, lyrics, tunings, logs, recordings, settings)
 	*/
-	exportSyncPayload(settings) {
+	exportSyncPayload(settings, currentInstrumentId) {
 		return {
 			schemaVersion: DB_VERSION$2,
 			updatedAt: (/* @__PURE__ */ new Date()).toISOString(),
@@ -12519,11 +12761,96 @@ var TunerDatabase = class {
 			customInstruments: [...this.instrumentsCache],
 			songs: [...this.songsCache],
 			deletedSongIds: Array.from(this.deletedSongIds),
+			recordings: sessionRecorderDB.getSessionsList(),
+			deletedRecordingIds: sessionRecorderDB.getDeletedRecordingIds(),
+			currentInstrumentId,
 			settings
 		};
 	}
 	/**
-	* Restore user payload from Google Drive cloud backup
+	* Smart bidirectional merge between local offline storage and Google Drive backup.
+	* Preserves additions & newer edits from both sides and stores everything locally for offline use.
+	*/
+	async mergeCloudSyncPayload(remotePayload, localSettings, localInstrumentId) {
+		if (!remotePayload) {
+			const payload = this.exportSyncPayload(localSettings, localInstrumentId);
+			return {
+				mergedPayload: payload,
+				songsCount: payload.songs.length,
+				instrumentsCount: payload.customInstruments.length,
+				sessionsCount: payload.sessions.length,
+				recordingsCount: (payload.recordings || []).length
+			};
+		}
+		const mergedDeletedSongs = /* @__PURE__ */ new Set([...Array.from(this.deletedSongIds), ...remotePayload.deletedSongIds || []]);
+		const localRecDeleted = sessionRecorderDB.getDeletedRecordingIds();
+		const mergedDeletedRecordings = /* @__PURE__ */ new Set([...localRecDeleted, ...remotePayload.deletedRecordingIds || []]);
+		const songsMap = /* @__PURE__ */ new Map();
+		for (const s of remotePayload.songs || []) if (!mergedDeletedSongs.has(s.id)) songsMap.set(s.id, s);
+		for (const s of this.songsCache) {
+			if (mergedDeletedSongs.has(s.id)) continue;
+			const existing = songsMap.get(s.id);
+			if (!existing || (s.updatedAt || 0) >= (existing.updatedAt || 0)) songsMap.set(s.id, s);
+		}
+		const mergedSongs = Array.from(songsMap.values());
+		const instMap = /* @__PURE__ */ new Map();
+		for (const inst of remotePayload.customInstruments || []) instMap.set(inst.id, inst);
+		for (const inst of this.instrumentsCache) instMap.set(inst.id, inst);
+		const mergedInstruments = Array.from(instMap.values());
+		const sessMap = /* @__PURE__ */ new Map();
+		for (const sess of remotePayload.sessions || []) sessMap.set(sess.id, sess);
+		for (const sess of this.sessionsCache) sessMap.set(sess.id, sess);
+		const mergedSessions = Array.from(sessMap.values()).sort((a, b) => b.timestamp - a.timestamp);
+		const recMap = /* @__PURE__ */ new Map();
+		for (const rec of remotePayload.recordings || []) if (!mergedDeletedRecordings.has(rec.id)) recMap.set(rec.id, rec);
+		for (const rec of sessionRecorderDB.getSessionsList()) if (!mergedDeletedRecordings.has(rec.id)) recMap.set(rec.id, rec);
+		const mergedRecordings = Array.from(recMap.values()).sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+		this.sessionsCache = mergedSessions;
+		this.instrumentsCache = mergedInstruments;
+		this.songsCache = mergedSongs;
+		this.deletedSongIds = mergedDeletedSongs;
+		this.persistCacheToLocalStorage();
+		localStorage.setItem("accordeur_last_backup_date", (/* @__PURE__ */ new Date()).toLocaleDateString("fr-FR"));
+		offlineSyncManager.runWithoutDirtyTracking(() => {
+			sessionRecorderDB.replaceAllMetadata(mergedRecordings, Array.from(mergedDeletedRecordings));
+		});
+		if (this.db) try {
+			const tx = this.db.transaction([
+				STORE_SESSIONS,
+				STORE_INSTRUMENTS,
+				STORE_SONGS
+			], "readwrite");
+			tx.objectStore(STORE_SESSIONS).clear();
+			mergedSessions.forEach((s) => tx.objectStore(STORE_SESSIONS).put(s));
+			tx.objectStore(STORE_INSTRUMENTS).clear();
+			mergedInstruments.forEach((i) => tx.objectStore(STORE_INSTRUMENTS).put(i));
+			tx.objectStore(STORE_SONGS).clear();
+			mergedSongs.forEach((s) => tx.objectStore(STORE_SONGS).put(s));
+		} catch (e) {
+			console.warn("IndexedDB merge persist fallback:", e);
+		}
+		this.notifyListeners();
+		return {
+			mergedPayload: {
+				schemaVersion: DB_VERSION$2,
+				updatedAt: (/* @__PURE__ */ new Date()).toISOString(),
+				sessions: mergedSessions,
+				customInstruments: mergedInstruments,
+				songs: mergedSongs,
+				deletedSongIds: Array.from(mergedDeletedSongs),
+				recordings: mergedRecordings,
+				deletedRecordingIds: Array.from(mergedDeletedRecordings),
+				currentInstrumentId: localInstrumentId || remotePayload.currentInstrumentId,
+				settings: localSettings || remotePayload.settings
+			},
+			songsCount: mergedSongs.length,
+			instrumentsCount: mergedInstruments.length,
+			sessionsCount: mergedSessions.length,
+			recordingsCount: mergedRecordings.length
+		};
+	}
+	/**
+	* Restore user payload from Google Drive cloud backup (overwrites local cache cleanly)
 	*/
 	async importCloudSyncPayload(payload) {
 		if (!payload || !Array.isArray(payload.songs) || !Array.isArray(payload.sessions)) throw new Error("Données Google Drive invalides.");
@@ -12533,6 +12860,9 @@ var TunerDatabase = class {
 		this.deletedSongIds = new Set(payload.deletedSongIds || []);
 		this.persistCacheToLocalStorage();
 		localStorage.setItem("accordeur_last_backup_date", (/* @__PURE__ */ new Date()).toLocaleDateString("fr-FR"));
+		if (payload.recordings) offlineSyncManager.runWithoutDirtyTracking(() => {
+			sessionRecorderDB.replaceAllMetadata(payload.recordings || [], payload.deletedRecordingIds || []);
+		});
 		if (this.db) try {
 			const tx = this.db.transaction([
 				STORE_SESSIONS,
@@ -12552,7 +12882,8 @@ var TunerDatabase = class {
 		return {
 			songsCount: this.songsCache.length,
 			instrumentsCount: this.instrumentsCache.length,
-			sessionsCount: this.sessionsCache.length
+			sessionsCount: this.sessionsCache.length,
+			recordingsCount: (payload.recordings || []).length
 		};
 	}
 	subscribe(fn) {
@@ -13615,43 +13946,68 @@ var AudioPitchEngine = class {
 		this.preampGain = null;
 		this.lowpassFilter = null;
 		this.highpassFilter = null;
-		this.buffer = /* @__PURE__ */ new Float32Array(2048);
+		this.buffer = /* @__PURE__ */ new Float32Array(4096);
+		this.dec = /* @__PURE__ */ new Float32Array(0);
+		this.nsdf = /* @__PURE__ */ new Float32Array(0);
 		this.isRunning = false;
+		this.startPromise = null;
+		this.silentFrames = 0;
+		this.lastRestartAt = 0;
+		this.currentGain = 4.6;
 		this.isNoteActive = false;
 		this.lastDetectedFreq = 0;
 		this.framesSinceLastDetection = 0;
-		this.maxHoldFrames = 28;
+		this.maxHoldFrames = 75;
 		this.f0 = 0;
 		this.f1 = 0;
 		this.f2 = 0;
 		this.fCount = 0;
 		this.smoothedFrequency = 0;
+		this.smoothedTrendCentsPerSec = 0;
+		this.lastFreqTimestamp = 0;
 	}
-	async start() {
-		if (this.isRunning) return;
+	start() {
+		if (this.isRunning) return Promise.resolve();
+		if (this.startPromise) return this.startPromise;
+		this.startPromise = this.doStart().finally(() => {
+			this.startPromise = null;
+		});
+		return this.startPromise;
+	}
+	async doStart() {
 		try {
 			const AudioCtx = window.AudioContext || window.webkitAudioContext;
 			this.audioContext = new AudioCtx();
+			this.audioContext.onstatechange = () => {
+				const ctx = this.audioContext;
+				if (this.isRunning && ctx && ctx.state !== "running" && ctx.state !== "closed") ctx.resume().catch(() => void 0);
+			};
 			if (this.audioContext.state === "suspended") await this.audioContext.resume();
 			this.mediaStream = await navigator.mediaDevices.getUserMedia({ audio: {
 				echoCancellation: false,
 				noiseSuppression: false,
 				autoGainControl: false
 			} });
+			this.mediaStream.getAudioTracks().forEach((track) => {
+				track.onended = () => {
+					this.silentFrames = 1e6;
+				};
+			});
 			this.sourceNode = this.audioContext.createMediaStreamSource(this.mediaStream);
+			this.currentGain = 4.6;
 			this.preampGain = this.audioContext.createGain();
-			this.preampGain.gain.setValueAtTime(2.4, this.audioContext.currentTime);
+			this.preampGain.gain.setValueAtTime(this.currentGain, this.audioContext.currentTime);
 			this.highpassFilter = this.audioContext.createBiquadFilter();
 			this.highpassFilter.type = "highpass";
-			this.highpassFilter.frequency.setValueAtTime(26, this.audioContext.currentTime);
+			this.highpassFilter.frequency.setValueAtTime(25, this.audioContext.currentTime);
 			this.highpassFilter.Q.setValueAtTime(.707, this.audioContext.currentTime);
 			this.lowpassFilter = this.audioContext.createBiquadFilter();
 			this.lowpassFilter.type = "lowpass";
-			this.lowpassFilter.frequency.setValueAtTime(1700, this.audioContext.currentTime);
+			this.lowpassFilter.frequency.setValueAtTime(1850, this.audioContext.currentTime);
 			this.lowpassFilter.Q.setValueAtTime(.707, this.audioContext.currentTime);
 			this.analyser = this.audioContext.createAnalyser();
-			this.analyser.fftSize = 2048;
-			this.analyser.smoothingTimeConstant = .02;
+			this.analyser.fftSize = 4096;
+			this.analyser.smoothingTimeConstant = 0;
 			this.sourceNode.connect(this.preampGain);
 			this.preampGain.connect(this.highpassFilter);
 			this.highpassFilter.connect(this.lowpassFilter);
@@ -13666,6 +14022,8 @@ var AudioPitchEngine = class {
 	}
 	stop() {
 		this.isRunning = false;
+		this.silentFrames = 0;
+		if (this.audioContext) this.audioContext.onstatechange = null;
 		if (this.mediaStream) {
 			this.mediaStream.getTracks().forEach((track) => track.stop());
 			this.mediaStream = null;
@@ -13696,6 +14054,26 @@ var AudioPitchEngine = class {
 	isActive() {
 		return this.isRunning;
 	}
+	/**
+	* Ensures the microphone stream & AudioContext stay continuously alive on mobile.
+	*/
+	async keepAlive() {
+		if (!this.isRunning || !this.audioContext) return false;
+		if (this.audioContext.state !== "running" && this.audioContext.state !== "closed") try {
+			await this.audioContext.resume();
+		} catch {}
+		const tracks = this.mediaStream ? this.mediaStream.getAudioTracks() : [];
+		const trackDead = tracks.length === 0 || tracks.every((t) => t.readyState === "ended");
+		const contextDead = this.audioContext.state === "closed";
+		const stuckSilent = this.silentFrames > 180;
+		if ((trackDead || contextDead || stuckSilent) && Date.now() - this.lastRestartAt > 3500) {
+			this.lastRestartAt = Date.now();
+			this.stop();
+			await this.start();
+			return true;
+		}
+		return false;
+	}
 	getMediaStream() {
 		return this.mediaStream;
 	}
@@ -13709,6 +14087,8 @@ var AudioPitchEngine = class {
 		this.isNoteActive = false;
 		this.lastDetectedFreq = 0;
 		this.smoothedFrequency = 0;
+		this.smoothedTrendCentsPerSec = 0;
+		this.lastFreqTimestamp = 0;
 		this.framesSinceLastDetection = 0;
 		this.f0 = 0;
 		this.f1 = 0;
@@ -13716,10 +14096,131 @@ var AudioPitchEngine = class {
 		this.fCount = 0;
 	}
 	/**
-	* Sample the current audio frame and detect fundamental frequency.
-	* Continuous, ultra-sensitive tracking during machine-head tuning adjustments.
+	* Ultra-fast McLeod Pitch Method (NSDF):
+	* - Decimates to ~11kHz
+	* - Computes NSDF over a tight 512-sample correlation window (<0.5ms on mobile CPUs)
+	* - Refines ONLY the chosen peak at full sample rate for sub-cent precision
 	*/
-	detectPitch(sensitivity = .6) {
+	estimatePitch(sampleRate) {
+		const buf = this.buffer;
+		const n = buf.length;
+		const D = Math.max(2, Math.round(sampleRate / 11025));
+		const L = Math.floor(n / D);
+		if (this.dec.length !== L) this.dec = new Float32Array(L);
+		const dec = this.dec;
+		for (let i = 0; i < L; i++) {
+			let sum = 0;
+			const base = i * D;
+			for (let k = 0; k < D; k++) sum += buf[base + k];
+			dec[i] = sum / D;
+		}
+		const sr = sampleRate / D;
+		const minTau = Math.max(2, Math.floor(sr / 1800));
+		const maxTau = Math.min(L - 32, Math.floor(sr / 28));
+		if (maxTau <= minTau + 2) return null;
+		if (this.nsdf.length < maxTau + 2) this.nsdf = new Float32Array(maxTau + 2);
+		const nsdf = this.nsdf;
+		const windowEnd = Math.min(L - maxTau, 520);
+		for (let tau = 0; tau <= maxTau; tau++) {
+			let r = 0;
+			let m = 0;
+			for (let j = 0; j < windowEnd; j++) {
+				const x = dec[j];
+				const y = dec[j + tau];
+				r += x * y;
+				m += x * x + y * y;
+			}
+			nsdf[tau] = m > 1e-12 ? 2 * r / m : 0;
+		}
+		let tau = 1;
+		while (tau < maxTau && nsdf[tau] > 0) tau++;
+		const peaks = [];
+		let globalMax = 0;
+		while (tau < maxTau) {
+			while (tau < maxTau && nsdf[tau] <= 0) tau++;
+			let best = -1;
+			let bestVal = -1;
+			while (tau < maxTau && nsdf[tau] > 0) {
+				if (nsdf[tau] > bestVal) {
+					bestVal = nsdf[tau];
+					best = tau;
+				}
+				tau++;
+			}
+			if (best >= minTau && best + 1 <= maxTau) {
+				peaks.push(best);
+				if (bestVal > globalMax) globalMax = bestVal;
+			}
+		}
+		if (peaks.length === 0 || globalMax < .36) return null;
+		let chosen = peaks[0];
+		for (let i = 0; i < peaks.length; i++) {
+			const p = peaks[i];
+			if (nsdf[p] >= .88 * globalMax) {
+				chosen = p;
+				break;
+			}
+		}
+		if (this.isNoteActive && this.lastDetectedFreq > 0) for (let i = 0; i < peaks.length; i++) {
+			const p = peaks[i];
+			if (Math.abs(sr / p / this.lastDetectedFreq - 1) < .08 && nsdf[p] >= .7 * globalMax) {
+				chosen = p;
+				break;
+			}
+		}
+		const a = nsdf[chosen - 1];
+		const b = nsdf[chosen];
+		const c = nsdf[chosen + 1];
+		const denom = a - 2 * b + c;
+		const offset = Math.abs(denom) > 1e-12 ? .5 * (a - c) / denom : 0;
+		let tauRef = (chosen + Math.max(-.5, Math.min(.5, offset))) * D;
+		const center = Math.round(tauRef);
+		const lo = Math.max(2, center - D);
+		const hi = Math.min(n - 64, center + D);
+		const len = hi - lo + 1;
+		if (len >= 3) {
+			const fullWindow = Math.min(n - hi, 2048);
+			let bestIdx = 0;
+			let bestV = -2;
+			let prevV = 0;
+			let currV = 0;
+			const vals = new Float32Array(len);
+			for (let k = 0; k < len; k++) {
+				const t = lo + k;
+				let r = 0;
+				let m = 0;
+				for (let j = 0; j < fullWindow; j += 2) {
+					const x = buf[j];
+					const y = buf[j + t];
+					r += x * y;
+					m += x * x + y * y;
+				}
+				const v = m > 1e-12 ? 2 * r / m : 0;
+				vals[k] = v;
+				if (v > bestV) {
+					bestV = v;
+					bestIdx = k;
+				}
+			}
+			if (bestIdx > 0 && bestIdx < len - 1) {
+				prevV = vals[bestIdx - 1];
+				currV = vals[bestIdx];
+				const nextV = vals[bestIdx + 1];
+				const fd = prevV - 2 * currV + nextV;
+				const fo = Math.abs(fd) > 1e-12 ? .5 * (prevV - nextV) / fd : 0;
+				tauRef = lo + bestIdx + Math.max(-.5, Math.min(.5, fo));
+			} else tauRef = lo + bestIdx;
+		}
+		return {
+			freq: sampleRate / tauRef,
+			clarity: Math.min(1, Math.max(b, globalMax))
+		};
+	}
+	/**
+	* Sample the current audio frame at 60fps with adaptive mobile pre-amp
+	* and zero-lag pitch velocity tracking.
+	*/
+	detectPitch(sensitivity = .85) {
 		if (!this.isRunning || !this.analyser || !this.audioContext) return null;
 		this.analyser.getFloatTimeDomainData(this.buffer);
 		let sumSquares = 0;
@@ -13728,78 +14229,49 @@ var AudioPitchEngine = class {
 			sumSquares += val * val;
 		}
 		const rms = Math.sqrt(sumSquares / this.buffer.length);
-		const attackThreshold = 6e-4 + (1 - sensitivity) * .006;
-		const sustainThreshold = attackThreshold * .18;
+		this.silentFrames = rms === 0 ? this.silentFrames + 1 : 0;
+		if (this.preampGain && rms > 5e-5) {
+			let targetGain = this.currentGain;
+			if (rms < .008) targetGain = Math.min(9, this.currentGain + .06);
+			else if (rms > .16) targetGain = Math.max(2.2, this.currentGain - .15);
+			if (Math.abs(targetGain - this.currentGain) > .02) {
+				this.currentGain = targetGain;
+				this.preampGain.gain.setTargetAtTime(this.currentGain, this.audioContext.currentTime, .08);
+			}
+		}
+		const attackThreshold = 12e-5 + (1 - Math.max(.1, Math.min(1, sensitivity))) * .0014;
+		const sustainThreshold = attackThreshold * .12;
 		if (rms < (this.isNoteActive ? sustainThreshold : attackThreshold)) {
 			this.framesSinceLastDetection++;
+			this.smoothedTrendCentsPerSec *= .8;
 			if (this.isNoteActive && this.framesSinceLastDetection <= this.maxHoldFrames && this.smoothedFrequency > 0) return {
 				frequency: this.smoothedFrequency,
-				clarity: Math.max(.6, 1 - this.framesSinceLastDetection / this.maxHoldFrames * .4),
+				clarity: Math.max(.55, 1 - this.framesSinceLastDetection / this.maxHoldFrames * .45),
 				volumeRms: rms,
-				isStable: true
+				isStable: true,
+				isHolding: true,
+				trendCentsPerSec: this.smoothedTrendCentsPerSec
 			};
 			this.isNoteActive = false;
+			this.smoothedTrendCentsPerSec = 0;
 			return null;
 		}
-		const sampleRate = this.audioContext.sampleRate;
-		const bufferLen = this.buffer.length;
-		const windowSize = Math.floor(bufferLen / 2);
-		const minTau = Math.max(4, Math.floor(sampleRate / 3500));
-		const maxTau = Math.min(windowSize - 1, Math.floor(sampleRate / 28));
-		let m0 = 0;
-		for (let i = 0; i < windowSize; i++) m0 += this.buffer[i] * this.buffer[i];
-		let bestTau = -1;
-		let maxNsdf = -1;
-		let inPosSlope = false;
-		let prevVal = 0;
-		const clarityCutoff = .52;
-		for (let tau = minTau; tau < maxTau; tau++) {
-			let rTau = 0;
-			for (let i = 0; i < windowSize; i += 2) rTau += this.buffer[i] * this.buffer[i + tau];
-			rTau *= 2;
-			const nsdf = 2 * rTau / (m0 + m0 + 1e-9);
-			if (nsdf > prevVal) inPosSlope = true;
-			else if (inPosSlope && prevVal > clarityCutoff) {
-				const candidateTau = tau - 1;
-				if (this.isNoteActive && this.lastDetectedFreq > 0) {
-					const ratio = sampleRate / candidateTau / this.lastDetectedFreq;
-					if (Math.abs(ratio - 1) < .16) {
-						bestTau = candidateTau;
-						maxNsdf = prevVal;
-						break;
-					}
-				}
-				if (prevVal > maxNsdf) {
-					maxNsdf = prevVal;
-					bestTau = candidateTau;
-					if (maxNsdf > .86) break;
-				}
-				inPosSlope = false;
-			}
-			prevVal = nsdf;
-		}
-		if (bestTau === -1 || maxNsdf < .45) {
+		const detection = this.estimatePitch(this.audioContext.sampleRate);
+		if (!detection) {
 			this.framesSinceLastDetection++;
+			this.smoothedTrendCentsPerSec *= .85;
 			if (this.isNoteActive && this.framesSinceLastDetection <= this.maxHoldFrames && this.smoothedFrequency > 0) return {
 				frequency: this.smoothedFrequency,
-				clarity: .65,
+				clarity: .6,
 				volumeRms: rms,
-				isStable: false
+				isStable: false,
+				isHolding: true,
+				trendCentsPerSec: this.smoothedTrendCentsPerSec
 			};
 			return null;
 		}
-		let alphaCorr = 0;
-		let betaCorr = 0;
-		let gammaCorr = 0;
-		for (let i = 0; i < windowSize; i++) {
-			alphaCorr += this.buffer[i] * this.buffer[i + bestTau - 1];
-			betaCorr += this.buffer[i] * this.buffer[i + bestTau];
-			gammaCorr += this.buffer[i] * this.buffer[i + bestTau + 1];
-		}
-		const denom = 2 * (2 * betaCorr - alphaCorr - gammaCorr);
-		let delta = 0;
-		if (Math.abs(denom) > 1e-9) delta = (alphaCorr - gammaCorr) / denom;
-		const rawFreq = sampleRate / (bestTau + Math.max(-.5, Math.min(.5, delta)));
+		const rawFreq = detection.freq;
+		const maxNsdf = detection.clarity;
 		if (rawFreq < 28 || rawFreq > 3800) return null;
 		this.f2 = this.f1;
 		this.f1 = this.f0;
@@ -13812,11 +14284,20 @@ var AudioPitchEngine = class {
 			const c = this.f2;
 			medianFreq = Math.max(Math.min(a, b), Math.min(Math.max(a, b), c));
 		}
-		const freqDelta = medianFreq - this.smoothedFrequency;
-		if (!this.isNoteActive || this.smoothedFrequency === 0 || Math.abs(freqDelta) > 35) this.smoothedFrequency = medianFreq;
-		else {
-			const trackingAlpha = Math.abs(freqDelta) > .35 ? .85 : .34;
+		const now = performance.now();
+		const dtSec = this.lastFreqTimestamp > 0 ? Math.max(.008, (now - this.lastFreqTimestamp) / 1e3) : .016;
+		this.lastFreqTimestamp = now;
+		const prevFreq = this.smoothedFrequency;
+		const freqDelta = medianFreq - prevFreq;
+		if (!this.isNoteActive || prevFreq === 0 || Math.abs(freqDelta) > 35) {
+			this.smoothedFrequency = medianFreq;
+			this.smoothedTrendCentsPerSec = 0;
+		} else {
+			const trackingAlpha = Math.abs(freqDelta) > .25 ? .85 : .45;
 			this.smoothedFrequency += freqDelta * trackingAlpha;
+			const instCentsDelta = 1200 * Math.log2(this.smoothedFrequency / prevFreq);
+			const instVelocity = Math.max(-180, Math.min(180, instCentsDelta / dtSec));
+			this.smoothedTrendCentsPerSec = this.smoothedTrendCentsPerSec * .72 + instVelocity * .28;
 		}
 		this.isNoteActive = true;
 		this.lastDetectedFreq = this.smoothedFrequency;
@@ -13825,7 +14306,9 @@ var AudioPitchEngine = class {
 			frequency: this.smoothedFrequency,
 			clarity: Math.min(1, maxNsdf),
 			volumeRms: rms,
-			isStable: Math.abs(freqDelta) < .4
+			isStable: Math.abs(this.smoothedTrendCentsPerSec) < 4,
+			isHolding: false,
+			trendCentsPerSec: this.smoothedTrendCentsPerSec
 		};
 	}
 };
@@ -14363,7 +14846,7 @@ var require_jsx_runtime = /* @__PURE__ */ __commonJSMin(((exports, module) => {
 //#endregion
 //#region src/components/NeedleGauge.tsx
 var import_jsx_runtime = require_jsx_runtime();
-var NeedleGauge = ({ cents, inTune, tolerance, isActive, noteName, octave, solfege, frequency, targetFrequency, notation }) => {
+var NeedleGauge = ({ cents, tolerance, isActive, noteName, octave, solfege, frequency, targetFrequency, notation, trendCentsPerSec = 0, isHolding: engineHolding = false, livePitchRef }) => {
 	const [visualCents, setVisualCents] = (0, import_react.useState)(0);
 	const [visualNote, setVisualNote] = (0, import_react.useState)({
 		name: noteName,
@@ -14374,6 +14857,10 @@ var NeedleGauge = ({ cents, inTune, tolerance, isActive, noteName, octave, solfe
 	});
 	const [isHolding, setIsHolding] = (0, import_react.useState)(false);
 	const holdTimeoutRef = (0, import_react.useRef)(null);
+	const needleGroupRef = (0, import_react.useRef)(null);
+	const currentAngleRef = (0, import_react.useRef)(0);
+	const targetCentsRef = (0, import_react.useRef)(0);
+	const effectiveActiveRef = (0, import_react.useRef)(false);
 	(0, import_react.useEffect)(() => {
 		if (isActive) {
 			if (holdTimeoutRef.current) {
@@ -14388,13 +14875,13 @@ var NeedleGauge = ({ cents, inTune, tolerance, isActive, noteName, octave, solfe
 				freq: frequency,
 				target: targetFrequency
 			});
-			setIsHolding(false);
+			setIsHolding(engineHolding);
 		} else if (!isHolding && visualNote.freq > 0) {
 			setIsHolding(true);
 			holdTimeoutRef.current = window.setTimeout(() => {
 				setIsHolding(false);
 				setVisualCents(0);
-			}, 850);
+			}, 1600);
 		}
 	}, [
 		isActive,
@@ -14403,255 +14890,318 @@ var NeedleGauge = ({ cents, inTune, tolerance, isActive, noteName, octave, solfe
 		octave,
 		solfege,
 		frequency,
-		targetFrequency
+		targetFrequency,
+		engineHolding
 	]);
+	(0, import_react.useEffect)(() => {
+		return () => {
+			if (holdTimeoutRef.current) clearTimeout(holdTimeoutRef.current);
+		};
+	}, []);
 	const effectiveActive = isActive || isHolding;
 	const currentCents = effectiveActive ? isActive ? cents : visualCents : 0;
 	const currentInTune = Math.abs(currentCents) <= tolerance && effectiveActive;
-	const angle = Math.max(-50, Math.min(50, currentCents)) / 50 * 48;
+	targetCentsRef.current = currentCents;
+	effectiveActiveRef.current = effectiveActive;
+	(0, import_react.useEffect)(() => {
+		let rafId = 0;
+		const animateNeedle = () => {
+			rafId = requestAnimationFrame(animateNeedle);
+			const liveCents = livePitchRef?.current && isActive ? livePitchRef.current.cents : targetCentsRef.current;
+			const diff = (effectiveActiveRef.current ? Math.max(-50, Math.min(50, liveCents)) : 0) / 50 * 48 - currentAngleRef.current;
+			currentAngleRef.current += Math.abs(diff) < .04 ? diff : diff * .42;
+			if (needleGroupRef.current) needleGroupRef.current.style.transform = `rotate(${currentAngleRef.current.toFixed(2)}deg)`;
+		};
+		rafId = requestAnimationFrame(animateNeedle);
+		return () => cancelAnimationFrame(rafId);
+	}, [livePitchRef, isActive]);
 	const displayTitle = notation === "solfege" ? isActive ? solfege : visualNote.solfege : isActive ? noteName : visualNote.name;
 	const secondaryTitle = notation === "solfege" ? isActive ? noteName : visualNote.name : isActive ? solfege : visualNote.solfege;
 	const displayOctave = isActive ? octave : visualNote.octave;
 	const displayFreq = isActive ? frequency : visualNote.freq;
 	const displayTarget = isActive ? targetFrequency : visualNote.target;
-	let statusText = "En attente de son...";
+	const isFlat = effectiveActive && currentCents < -tolerance;
+	const isSharp = effectiveActive && currentCents > tolerance;
+	const movingUp = isActive && trendCentsPerSec > 4;
+	const movingDown = isActive && trendCentsPerSec < -4;
+	let statusText = "Écoute continue... jouez une note";
 	if (effectiveActive) {
 		if (currentInTune) statusText = "PARFAITEMENT ACCORDÉ";
-		else if (currentCents < -tolerance) statusText = `TROP BAS (${Math.round(currentCents)} ¢)`;
-		else if (currentCents > tolerance) statusText = `TROP HAUT (+${Math.round(currentCents)} ¢)`;
+		else if (isFlat) statusText = `TROP BAS (${Math.round(currentCents)} ¢) · MONTER ↑`;
+		else if (isSharp) statusText = `TROP HAUT (+${Math.round(currentCents)} ¢) · DESCENDRE ↓`;
+	}
+	let movementLabel = "● Tonalité stable";
+	let movementClass = "text-neutral-400 border-neutral-800 bg-neutral-900/80";
+	if (!effectiveActive) movementLabel = "Micro prêt · Écoute continue";
+	else if (movingUp) {
+		movementLabel = "↑ Tonalité monte";
+		movementClass = "text-amber-300 border-amber-500/40 bg-amber-950/50";
+	} else if (movingDown) {
+		movementLabel = "↓ Tonalité descend";
+		movementClass = "text-sky-300 border-sky-500/40 bg-sky-950/50";
+	} else if (currentInTune) {
+		movementLabel = "✓ Justesse verrouillée";
+		movementClass = "text-emerald-300 border-emerald-500/40 bg-emerald-950/50";
 	}
 	return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 		className: "relative w-full max-w-sm mx-auto flex flex-col items-center select-none",
-		children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-			className: "relative w-full aspect-[2/1] overflow-hidden flex items-end justify-center",
-			children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("svg", {
-				viewBox: "0 0 300 150",
-				className: "w-full h-full",
-				preserveAspectRatio: "xMidYMax meet",
+		children: [
+			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				className: "w-full flex items-center justify-between px-3 mb-1 text-[10px] font-mono font-bold tracking-wide",
 				children: [
-					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("defs", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("filter", {
-						id: "emeraldGlow",
-						x: "-30%",
-						y: "-30%",
-						width: "160%",
-						height: "160%",
-						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("feGaussianBlur", {
-							stdDeviation: "4",
-							result: "blur"
-						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("feComposite", {
-							in: "SourceGraphic",
-							in2: "blur",
-							operator: "over"
-						})]
-					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("linearGradient", {
-						id: "arcGrad",
-						x1: "0%",
-						y1: "0%",
-						x2: "100%",
-						y2: "0%",
-						children: [
-							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("stop", {
-								offset: "0%",
-								stopColor: "#f59e0b",
-								stopOpacity: "0.3"
-							}),
-							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("stop", {
-								offset: "35%",
-								stopColor: "#f59e0b",
-								stopOpacity: "0.8"
-							}),
-							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("stop", {
-								offset: "48%",
-								stopColor: "#10b981"
-							}),
-							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("stop", {
-								offset: "52%",
-								stopColor: "#10b981"
-							}),
-							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("stop", {
-								offset: "65%",
-								stopColor: "#38bdf8",
-								stopOpacity: "0.8"
-							}),
-							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("stop", {
-								offset: "100%",
-								stopColor: "#38bdf8",
-								stopOpacity: "0.3"
-							})
-						]
-					})] }),
-					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("path", {
-						d: "M 30 140 A 120 120 0 0 1 270 140",
-						fill: "none",
-						stroke: "#262626",
-						strokeWidth: "16",
-						strokeLinecap: "round"
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+						className: `px-2 py-0.5 rounded-full border transition-all ${isFlat ? "bg-amber-500/20 text-amber-300 border-amber-500/50 shadow-[0_0_10px_rgba(245,158,11,0.3)]" : "bg-neutral-900/50 text-neutral-600 border-neutral-800/60"}`,
+						children: "◄ TENDRE ↑"
 					}),
-					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("path", {
-						d: "M 30 140 A 120 120 0 0 1 270 140",
-						fill: "none",
-						stroke: "url(#arcGrad)",
-						strokeWidth: "6",
-						strokeLinecap: "round",
-						opacity: "0.85"
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+						className: `px-2 py-0.5 rounded-full border transition-all ${currentInTune ? "bg-emerald-500/25 text-emerald-300 border-emerald-400/60 shadow-[0_0_12px_rgba(52,211,153,0.4)]" : "bg-neutral-900/50 text-neutral-600 border-neutral-800/60"}`,
+						children: "✓ JUSTE"
 					}),
-					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("path", {
-						d: "M 140 20 A 120 120 0 0 1 160 20",
-						fill: "none",
-						stroke: currentInTune ? "#34d399" : "#10b981",
-						strokeWidth: currentInTune ? "12" : "8",
-						strokeLinecap: "round",
-						filter: currentInTune ? "url(#emeraldGlow)" : void 0
-					}),
-					[
-						-50,
-						-40,
-						-30,
-						-20,
-						-10,
-						0,
-						10,
-						20,
-						30,
-						40,
-						50
-					].map((tickVal) => {
-						const tickAngle = tickVal / 50 * 48 * (Math.PI / 180);
-						const isMajor = tickVal % 20 === 0 || tickVal === 0;
-						const rOuter = 132;
-						const rInner = isMajor ? 116 : 124;
-						const rText = 100;
-						const cx = 150;
-						const cy = 140;
-						const x1 = cx + Math.sin(tickAngle) * rInner;
-						const y1 = cy - Math.cos(tickAngle) * rInner;
-						const x2 = cx + Math.sin(tickAngle) * rOuter;
-						const y2 = cy - Math.cos(tickAngle) * rOuter;
-						const xt = cx + Math.sin(tickAngle) * rText;
-						const yt = cy - Math.cos(tickAngle) * rText;
-						return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("g", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("line", {
-							x1,
-							y1,
-							x2,
-							y2,
-							stroke: tickVal === 0 ? currentInTune ? "#34d399" : "#10b981" : "#525252",
-							strokeWidth: tickVal === 0 ? 3 : isMajor ? 2 : 1
-						}), isMajor && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("text", {
-							x: xt,
-							y: yt + 4,
-							textAnchor: "middle",
-							fill: tickVal === 0 ? currentInTune ? "#34d399" : "#10b981" : "#737373",
-							fontSize: tickVal === 0 ? "11" : "9",
-							fontWeight: tickVal === 0 ? "bold" : "normal",
-							fontFamily: "monospace",
-							children: tickVal === 0 ? "0" : tickVal > 0 ? `+${tickVal}` : tickVal
-						})] }, tickVal);
-					}),
-					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("g", {
-						style: {
-							transformOrigin: "150px 140px",
-							transform: `rotate(${effectiveActive ? angle : 0}deg)`,
-							transition: "transform 0.045s ease-out"
-						},
-						children: [
-							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("line", {
-								x1: "150",
-								y1: "140",
-								x2: "150",
-								y2: "18",
-								stroke: "#000000",
-								strokeWidth: "4",
-								opacity: "0.4"
-							}),
-							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("line", {
-								x1: "150",
-								y1: "140",
-								x2: "150",
-								y2: "16",
-								stroke: currentInTune ? "#34d399" : effectiveActive ? "#ffffff" : "#737373",
-								strokeWidth: "2.5",
-								strokeLinecap: "round",
-								filter: currentInTune ? "url(#emeraldGlow)" : void 0
-							}),
-							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("circle", {
-								cx: "150",
-								cy: "16",
-								r: "3.5",
-								fill: currentInTune ? "#34d399" : effectiveActive ? "#ffffff" : "#737373"
-							})
-						]
-					}),
-					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("circle", {
-						cx: "150",
-						cy: "140",
-						r: "16",
-						fill: "#171717",
-						stroke: "#404040",
-						strokeWidth: "3"
-					}),
-					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("circle", {
-						cx: "150",
-						cy: "140",
-						r: "7",
-						fill: currentInTune ? "#34d399" : effectiveActive ? "#525252" : "#262626",
-						className: currentInTune ? "animate-pulse" : ""
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+						className: `px-2 py-0.5 rounded-full border transition-all ${isSharp ? "bg-sky-500/20 text-sky-300 border-sky-500/50 shadow-[0_0_10px_rgba(56,189,248,0.3)]" : "bg-neutral-900/50 text-neutral-600 border-neutral-800/60"}`,
+						children: "DÉTENDRE ↓ ►"
 					})
 				]
-			}), currentInTune && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "absolute inset-0 pointer-events-none bg-emerald-500/15 rounded-full blur-2xl transition-all duration-200" })]
-		}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-			className: "relative mt-2 flex flex-col items-center text-center",
-			children: [
-				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-					className: "flex items-baseline justify-center gap-1.5",
-					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-						className: `text-6xl font-black tracking-tight transition-colors duration-100 ${!effectiveActive ? "text-neutral-600" : currentInTune ? "text-emerald-400 drop-shadow-[0_0_24px_rgba(52,211,153,0.5)]" : isHolding ? "text-neutral-300" : "text-neutral-100"}`,
-						children: effectiveActive ? displayTitle : "--"
-					}), effectiveActive && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-						className: "text-2xl font-bold text-neutral-400 font-mono",
-						children: displayOctave
-					})]
-				}),
-				/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-					className: "flex items-center gap-2 mt-1 text-xs text-neutral-400 font-mono",
-					children: effectiveActive && displayFreq > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
-						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
-							className: "text-neutral-300 font-medium",
-							children: [secondaryTitle, displayOctave]
-						}),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "·" }),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
-							className: "tabular-nums text-neutral-200",
-							children: [displayFreq.toFixed(1), " Hz"]
-						}),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "·" }),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
-							className: "text-neutral-500",
-							children: [
-								"Cible: ",
-								displayTarget.toFixed(1),
-								" Hz"
-							]
-						})
-					] })
-				}),
-				/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-					className: "mt-3",
-					children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-						className: `px-3 py-1 rounded-full text-xs transition-all duration-150 border ${!effectiveActive ? "bg-neutral-900 border-neutral-800 text-neutral-500" : currentInTune ? "bg-emerald-950/80 border-emerald-500/50 text-emerald-300 shadow-[0_0_14px_rgba(16,185,129,0.3)]" : currentCents < -tolerance ? "bg-amber-950/50 border-amber-500/40 text-amber-300" : "bg-sky-950/50 border-sky-500/40 text-sky-300"}`,
-						children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-							className: "flex items-center gap-2",
-							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
-								className: "font-mono font-bold text-sm",
-								children: [effectiveActive ? currentCents > 0 ? `+${currentCents.toFixed(1)}` : currentCents.toFixed(1) : "0.0", " ¢"]
-							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-								className: "text-[11px] uppercase tracking-wider",
-								children: statusText
+			}),
+			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				className: "relative w-full aspect-[2/1] overflow-hidden flex items-end justify-center",
+				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("svg", {
+					viewBox: "0 0 300 150",
+					className: "w-full h-full",
+					preserveAspectRatio: "xMidYMax meet",
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("defs", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("filter", {
+							id: "emeraldGlow",
+							x: "-30%",
+							y: "-30%",
+							width: "160%",
+							height: "160%",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("feGaussianBlur", {
+								stdDeviation: "4",
+								result: "blur"
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("feComposite", {
+								in: "SourceGraphic",
+								in2: "blur",
+								operator: "over"
 							})]
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("linearGradient", {
+							id: "arcGrad",
+							x1: "0%",
+							y1: "0%",
+							x2: "100%",
+							y2: "0%",
+							children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("stop", {
+									offset: "0%",
+									stopColor: "#f59e0b",
+									stopOpacity: "0.35"
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("stop", {
+									offset: "35%",
+									stopColor: "#f59e0b",
+									stopOpacity: "0.85"
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("stop", {
+									offset: "48%",
+									stopColor: "#10b981"
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("stop", {
+									offset: "52%",
+									stopColor: "#10b981"
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("stop", {
+									offset: "65%",
+									stopColor: "#38bdf8",
+									stopOpacity: "0.85"
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("stop", {
+									offset: "100%",
+									stopColor: "#38bdf8",
+									stopOpacity: "0.35"
+								})
+							]
+						})] }),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("path", {
+							d: "M 30 140 A 120 120 0 0 1 270 140",
+							fill: "none",
+							stroke: "#262626",
+							strokeWidth: "16",
+							strokeLinecap: "round"
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("path", {
+							d: "M 30 140 A 120 120 0 0 1 270 140",
+							fill: "none",
+							stroke: "url(#arcGrad)",
+							strokeWidth: "6",
+							strokeLinecap: "round",
+							opacity: "0.9"
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("path", {
+							d: "M 140 20 A 120 120 0 0 1 160 20",
+							fill: "none",
+							stroke: currentInTune ? "#34d399" : "#10b981",
+							strokeWidth: currentInTune ? "12" : "8",
+							strokeLinecap: "round",
+							filter: currentInTune ? "url(#emeraldGlow)" : void 0
+						}),
+						[
+							-50,
+							-40,
+							-30,
+							-20,
+							-10,
+							0,
+							10,
+							20,
+							30,
+							40,
+							50
+						].map((tickVal) => {
+							const tickAngle = tickVal / 50 * 48 * (Math.PI / 180);
+							const isMajor = tickVal % 20 === 0 || tickVal === 0;
+							const rOuter = 132;
+							const rInner = isMajor ? 116 : 124;
+							const rText = 100;
+							const cx = 150;
+							const cy = 140;
+							const x1 = cx + Math.sin(tickAngle) * rInner;
+							const y1 = cy - Math.cos(tickAngle) * rInner;
+							const x2 = cx + Math.sin(tickAngle) * rOuter;
+							const y2 = cy - Math.cos(tickAngle) * rOuter;
+							const xt = cx + Math.sin(tickAngle) * rText;
+							const yt = cy - Math.cos(tickAngle) * rText;
+							return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("g", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("line", {
+								x1,
+								y1,
+								x2,
+								y2,
+								stroke: tickVal === 0 ? currentInTune ? "#34d399" : "#10b981" : "#525252",
+								strokeWidth: tickVal === 0 ? 3 : isMajor ? 2 : 1
+							}), isMajor && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("text", {
+								x: xt,
+								y: yt + 4,
+								textAnchor: "middle",
+								fill: tickVal === 0 ? currentInTune ? "#34d399" : "#10b981" : "#737373",
+								fontSize: tickVal === 0 ? "11" : "9",
+								fontWeight: tickVal === 0 ? "bold" : "normal",
+								fontFamily: "monospace",
+								children: tickVal === 0 ? "0" : tickVal > 0 ? `+${tickVal}` : tickVal
+							})] }, tickVal);
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("g", {
+							ref: needleGroupRef,
+							style: {
+								transformOrigin: "150px 140px",
+								willChange: "transform"
+							},
+							children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("line", {
+									x1: "150",
+									y1: "140",
+									x2: "150",
+									y2: "18",
+									stroke: "#000000",
+									strokeWidth: "4",
+									opacity: "0.4"
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("line", {
+									x1: "150",
+									y1: "140",
+									x2: "150",
+									y2: "16",
+									stroke: currentInTune ? "#34d399" : effectiveActive ? isFlat ? "#fbbf24" : "#38bdf8" : "#737373",
+									strokeWidth: "2.8",
+									strokeLinecap: "round",
+									filter: currentInTune ? "url(#emeraldGlow)" : void 0
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("circle", {
+									cx: "150",
+									cy: "16",
+									r: "3.8",
+									fill: currentInTune ? "#34d399" : effectiveActive ? isFlat ? "#fbbf24" : "#38bdf8" : "#737373"
+								})
+							]
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("circle", {
+							cx: "150",
+							cy: "140",
+							r: "16",
+							fill: "#171717",
+							stroke: "#404040",
+							strokeWidth: "3"
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("circle", {
+							cx: "150",
+							cy: "140",
+							r: "7",
+							fill: currentInTune ? "#34d399" : effectiveActive ? "#525252" : "#262626",
+							className: currentInTune ? "animate-pulse" : ""
 						})
+					]
+				}), currentInTune && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "absolute inset-0 pointer-events-none bg-emerald-500/15 rounded-full blur-2xl transition-all duration-200" })]
+			}),
+			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				className: "relative mt-2 flex flex-col items-center text-center",
+				children: [
+					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "flex items-baseline justify-center gap-1.5",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+							className: `text-6xl font-black tracking-tight transition-colors duration-100 ${!effectiveActive ? "text-neutral-600" : currentInTune ? "text-emerald-400 drop-shadow-[0_0_24px_rgba(52,211,153,0.5)]" : isHolding ? "text-neutral-300" : "text-neutral-100"}`,
+							children: effectiveActive ? displayTitle : "--"
+						}), effectiveActive && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+							className: "text-2xl font-bold text-neutral-400 font-mono",
+							children: displayOctave
+						})]
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+						className: "flex items-center gap-2 mt-1 text-xs text-neutral-400 font-mono",
+						children: effectiveActive && displayFreq > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+								className: "text-neutral-300 font-medium",
+								children: [secondaryTitle, displayOctave]
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "·" }),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+								className: "tabular-nums text-neutral-200",
+								children: [displayFreq.toFixed(1), " Hz"]
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "·" }),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+								className: "text-neutral-500",
+								children: [
+									"Cible: ",
+									displayTarget.toFixed(1),
+									" Hz"
+								]
+							})
+						] })
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "mt-3 flex flex-col items-center gap-1.5",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+							className: `px-3 py-1 rounded-full text-xs transition-all duration-100 border ${!effectiveActive ? "bg-neutral-900 border-neutral-800 text-neutral-500" : currentInTune ? "bg-emerald-950/80 border-emerald-500/50 text-emerald-300 shadow-[0_0_14px_rgba(16,185,129,0.3)]" : isFlat ? "bg-amber-950/50 border-amber-500/40 text-amber-300" : "bg-sky-950/50 border-sky-500/40 text-sky-300"}`,
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "flex items-center gap-2",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+									className: "font-mono font-bold text-sm tabular-nums",
+									children: [
+										effectiveActive ? currentCents > 0 ? `+${currentCents.toFixed(1)}` : currentCents.toFixed(1) : "0.0",
+										" ",
+										"¢"
+									]
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+									className: "text-[11px] uppercase tracking-wider",
+									children: statusText
+								})]
+							})
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+							className: `px-2.5 py-0.5 rounded-full text-[11px] font-mono font-semibold border transition-colors ${movementClass}`,
+							children: movementLabel
+						})]
 					})
-				})
-			]
-		})]
+				]
+			})
+		]
 	});
 };
 //#endregion
@@ -14831,11 +15381,11 @@ var createLucideIcon = (iconName, iconNode) => {
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$62 = [["path", {
+var __iconNode$61 = [["path", {
 	d: "M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2",
 	key: "169zse"
 }]];
-var Activity = createLucideIcon("activity", __iconNode$62);
+var Activity = createLucideIcon("activity", __iconNode$61);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/arrow-down.js
 /**
@@ -14844,14 +15394,14 @@ var Activity = createLucideIcon("activity", __iconNode$62);
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$61 = [["path", {
+var __iconNode$60 = [["path", {
 	d: "M12 5v14",
 	key: "s699le"
 }], ["path", {
 	d: "m19 12-7 7-7-7",
 	key: "1idqje"
 }]];
-var ArrowDown = createLucideIcon("arrow-down", __iconNode$61);
+var ArrowDown = createLucideIcon("arrow-down", __iconNode$60);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/arrow-left-right.js
 /**
@@ -14860,7 +15410,7 @@ var ArrowDown = createLucideIcon("arrow-down", __iconNode$61);
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$60 = [
+var __iconNode$59 = [
 	["path", {
 		d: "M8 3 4 7l4 4",
 		key: "9rb6wj"
@@ -14878,7 +15428,7 @@ var __iconNode$60 = [
 		key: "h6l3hr"
 	}]
 ];
-var ArrowLeftRight = createLucideIcon("arrow-left-right", __iconNode$60);
+var ArrowLeftRight = createLucideIcon("arrow-left-right", __iconNode$59);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/arrow-left.js
 /**
@@ -14887,14 +15437,14 @@ var ArrowLeftRight = createLucideIcon("arrow-left-right", __iconNode$60);
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$59 = [["path", {
+var __iconNode$58 = [["path", {
 	d: "m12 19-7-7 7-7",
 	key: "1l729n"
 }], ["path", {
 	d: "M19 12H5",
 	key: "x3x0zl"
 }]];
-var ArrowLeft = createLucideIcon("arrow-left", __iconNode$59);
+var ArrowLeft = createLucideIcon("arrow-left", __iconNode$58);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/arrow-right.js
 /**
@@ -14903,14 +15453,14 @@ var ArrowLeft = createLucideIcon("arrow-left", __iconNode$59);
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$58 = [["path", {
+var __iconNode$57 = [["path", {
 	d: "M5 12h14",
 	key: "1ays0h"
 }], ["path", {
 	d: "m12 5 7 7-7 7",
 	key: "xquz4c"
 }]];
-var ArrowRight = createLucideIcon("arrow-right", __iconNode$58);
+var ArrowRight = createLucideIcon("arrow-right", __iconNode$57);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/arrow-up.js
 /**
@@ -14919,14 +15469,14 @@ var ArrowRight = createLucideIcon("arrow-right", __iconNode$58);
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$57 = [["path", {
+var __iconNode$56 = [["path", {
 	d: "m5 12 7-7 7 7",
 	key: "hav0vg"
 }], ["path", {
 	d: "M12 19V5",
 	key: "x0mq9r"
 }]];
-var ArrowUp = createLucideIcon("arrow-up", __iconNode$57);
+var ArrowUp = createLucideIcon("arrow-up", __iconNode$56);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/book-open.js
 /**
@@ -14935,14 +15485,14 @@ var ArrowUp = createLucideIcon("arrow-up", __iconNode$57);
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$56 = [["path", {
+var __iconNode$55 = [["path", {
 	d: "M12 7v14",
 	key: "1akyts"
 }], ["path", {
 	d: "M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z",
 	key: "ruj8y"
 }]];
-var BookOpen = createLucideIcon("book-open", __iconNode$56);
+var BookOpen = createLucideIcon("book-open", __iconNode$55);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/bookmark-plus.js
 /**
@@ -14951,7 +15501,7 @@ var BookOpen = createLucideIcon("book-open", __iconNode$56);
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$55 = [
+var __iconNode$54 = [
 	["path", {
 		d: "m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z",
 		key: "1fy3hk"
@@ -14971,7 +15521,7 @@ var __iconNode$55 = [
 		key: "1gty7f"
 	}]
 ];
-var BookmarkPlus = createLucideIcon("bookmark-plus", __iconNode$55);
+var BookmarkPlus = createLucideIcon("bookmark-plus", __iconNode$54);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/calendar.js
 /**
@@ -14980,7 +15530,7 @@ var BookmarkPlus = createLucideIcon("bookmark-plus", __iconNode$55);
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$54 = [
+var __iconNode$53 = [
 	["path", {
 		d: "M8 2v4",
 		key: "1cmpym"
@@ -15002,7 +15552,7 @@ var __iconNode$54 = [
 		key: "8toen8"
 	}]
 ];
-var Calendar = createLucideIcon("calendar", __iconNode$54);
+var Calendar = createLucideIcon("calendar", __iconNode$53);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/chart-line.js
 /**
@@ -15011,14 +15561,14 @@ var Calendar = createLucideIcon("calendar", __iconNode$54);
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$53 = [["path", {
+var __iconNode$52 = [["path", {
 	d: "M3 3v16a2 2 0 0 0 2 2h16",
 	key: "c24i48"
 }], ["path", {
 	d: "m19 9-5 5-4-4-3 3",
 	key: "2osh9i"
 }]];
-var ChartLine = createLucideIcon("chart-line", __iconNode$53);
+var ChartLine = createLucideIcon("chart-line", __iconNode$52);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/check.js
 /**
@@ -15027,11 +15577,11 @@ var ChartLine = createLucideIcon("chart-line", __iconNode$53);
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$52 = [["path", {
+var __iconNode$51 = [["path", {
 	d: "M20 6 9 17l-5-5",
 	key: "1gmf2c"
 }]];
-var Check = createLucideIcon("check", __iconNode$52);
+var Check = createLucideIcon("check", __iconNode$51);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/chevron-down.js
 /**
@@ -15040,11 +15590,11 @@ var Check = createLucideIcon("check", __iconNode$52);
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$51 = [["path", {
+var __iconNode$50 = [["path", {
 	d: "m6 9 6 6 6-6",
 	key: "qrunsl"
 }]];
-var ChevronDown = createLucideIcon("chevron-down", __iconNode$51);
+var ChevronDown = createLucideIcon("chevron-down", __iconNode$50);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/chevron-right.js
 /**
@@ -15053,11 +15603,11 @@ var ChevronDown = createLucideIcon("chevron-down", __iconNode$51);
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$50 = [["path", {
+var __iconNode$49 = [["path", {
 	d: "m9 18 6-6-6-6",
 	key: "mthhwq"
 }]];
-var ChevronRight = createLucideIcon("chevron-right", __iconNode$50);
+var ChevronRight = createLucideIcon("chevron-right", __iconNode$49);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/chevron-up.js
 /**
@@ -15066,11 +15616,11 @@ var ChevronRight = createLucideIcon("chevron-right", __iconNode$50);
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$49 = [["path", {
+var __iconNode$48 = [["path", {
 	d: "m18 15-6-6-6 6",
 	key: "153udz"
 }]];
-var ChevronUp = createLucideIcon("chevron-up", __iconNode$49);
+var ChevronUp = createLucideIcon("chevron-up", __iconNode$48);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/circle-alert.js
 /**
@@ -15079,7 +15629,7 @@ var ChevronUp = createLucideIcon("chevron-up", __iconNode$49);
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$48 = [
+var __iconNode$47 = [
 	["circle", {
 		cx: "12",
 		cy: "12",
@@ -15101,7 +15651,7 @@ var __iconNode$48 = [
 		key: "4dfq90"
 	}]
 ];
-var CircleAlert = createLucideIcon("circle-alert", __iconNode$48);
+var CircleAlert = createLucideIcon("circle-alert", __iconNode$47);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/circle-check-big.js
 /**
@@ -15110,14 +15660,14 @@ var CircleAlert = createLucideIcon("circle-alert", __iconNode$48);
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$47 = [["path", {
+var __iconNode$46 = [["path", {
 	d: "M21.801 10A10 10 0 1 1 17 3.335",
 	key: "yps3ct"
 }], ["path", {
 	d: "m9 11 3 3L22 4",
 	key: "1pflzl"
 }]];
-var CircleCheckBig = createLucideIcon("circle-check-big", __iconNode$47);
+var CircleCheckBig = createLucideIcon("circle-check-big", __iconNode$46);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/clock.js
 /**
@@ -15126,7 +15676,7 @@ var CircleCheckBig = createLucideIcon("circle-check-big", __iconNode$47);
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$46 = [["path", {
+var __iconNode$45 = [["path", {
 	d: "M12 6v6l4 2",
 	key: "mmk7yg"
 }], ["circle", {
@@ -15135,7 +15685,7 @@ var __iconNode$46 = [["path", {
 	r: "10",
 	key: "1mglay"
 }]];
-var Clock = createLucideIcon("clock", __iconNode$46);
+var Clock = createLucideIcon("clock", __iconNode$45);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/cloud-download.js
 /**
@@ -15144,7 +15694,7 @@ var Clock = createLucideIcon("clock", __iconNode$46);
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$45 = [
+var __iconNode$44 = [
 	["path", {
 		d: "M12 13v8l-4-4",
 		key: "1f5nwf"
@@ -15158,30 +15708,7 @@ var __iconNode$45 = [
 		key: "ui1hmy"
 	}]
 ];
-var CloudDownload = createLucideIcon("cloud-download", __iconNode$45);
-//#endregion
-//#region node_modules/lucide-react/dist/esm/icons/cloud-upload.js
-/**
-* @license lucide-react v0.546.0 - ISC
-*
-* This source code is licensed under the ISC license.
-* See the LICENSE file in the root directory of this source tree.
-*/
-var __iconNode$44 = [
-	["path", {
-		d: "M12 13v8",
-		key: "1l5pq0"
-	}],
-	["path", {
-		d: "M4 14.899A7 7 0 1 1 15.71 8h1.79a4.5 4.5 0 0 1 2.5 8.242",
-		key: "1pljnt"
-	}],
-	["path", {
-		d: "m8 17 4-4 4 4",
-		key: "1quai1"
-	}]
-];
-var CloudUpload = createLucideIcon("cloud-upload", __iconNode$44);
+var CloudDownload = createLucideIcon("cloud-download", __iconNode$44);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/cloud.js
 /**
@@ -15284,29 +15811,6 @@ var __iconNode$39 = [
 ];
 var Download = createLucideIcon("download", __iconNode$39);
 //#endregion
-//#region node_modules/lucide-react/dist/esm/icons/external-link.js
-/**
-* @license lucide-react v0.546.0 - ISC
-*
-* This source code is licensed under the ISC license.
-* See the LICENSE file in the root directory of this source tree.
-*/
-var __iconNode$38 = [
-	["path", {
-		d: "M15 3h6v6",
-		key: "1q9fwt"
-	}],
-	["path", {
-		d: "M10 14 21 3",
-		key: "gplh6r"
-	}],
-	["path", {
-		d: "M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6",
-		key: "a6xqqp"
-	}]
-];
-var ExternalLink = createLucideIcon("external-link", __iconNode$38);
-//#endregion
 //#region node_modules/lucide-react/dist/esm/icons/file-check.js
 /**
 * @license lucide-react v0.546.0 - ISC
@@ -15314,7 +15818,7 @@ var ExternalLink = createLucideIcon("external-link", __iconNode$38);
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$37 = [
+var __iconNode$38 = [
 	["path", {
 		d: "M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z",
 		key: "1rqfz7"
@@ -15328,7 +15832,7 @@ var __iconNode$37 = [
 		key: "1grp1n"
 	}]
 ];
-var FileCheck = createLucideIcon("file-check", __iconNode$37);
+var FileCheck = createLucideIcon("file-check", __iconNode$38);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/file-text.js
 /**
@@ -15337,7 +15841,7 @@ var FileCheck = createLucideIcon("file-check", __iconNode$37);
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$36 = [
+var __iconNode$37 = [
 	["path", {
 		d: "M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z",
 		key: "1rqfz7"
@@ -15359,41 +15863,7 @@ var __iconNode$36 = [
 		key: "z1uh3a"
 	}]
 ];
-var FileText = createLucideIcon("file-text", __iconNode$36);
-//#endregion
-//#region node_modules/lucide-react/dist/esm/icons/git-branch.js
-/**
-* @license lucide-react v0.546.0 - ISC
-*
-* This source code is licensed under the ISC license.
-* See the LICENSE file in the root directory of this source tree.
-*/
-var __iconNode$35 = [
-	["line", {
-		x1: "6",
-		x2: "6",
-		y1: "3",
-		y2: "15",
-		key: "17qcm7"
-	}],
-	["circle", {
-		cx: "18",
-		cy: "6",
-		r: "3",
-		key: "1h7g24"
-	}],
-	["circle", {
-		cx: "6",
-		cy: "18",
-		r: "3",
-		key: "fqmcym"
-	}],
-	["path", {
-		d: "M18 9a9 9 0 0 1-9 9",
-		key: "n2h4wq"
-	}]
-];
-var GitBranch = createLucideIcon("git-branch", __iconNode$35);
+var FileText = createLucideIcon("file-text", __iconNode$37);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/guitar.js
 /**
@@ -15402,7 +15872,7 @@ var GitBranch = createLucideIcon("git-branch", __iconNode$35);
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$34 = [
+var __iconNode$36 = [
 	["path", {
 		d: "m11.9 12.1 4.514-4.514",
 		key: "109xqo"
@@ -15420,7 +15890,7 @@ var __iconNode$34 = [
 		key: "1de1vg"
 	}]
 ];
-var Guitar = createLucideIcon("guitar", __iconNode$34);
+var Guitar = createLucideIcon("guitar", __iconNode$36);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/history.js
 /**
@@ -15429,7 +15899,7 @@ var Guitar = createLucideIcon("guitar", __iconNode$34);
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$33 = [
+var __iconNode$35 = [
 	["path", {
 		d: "M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8",
 		key: "1357e3"
@@ -15443,7 +15913,7 @@ var __iconNode$33 = [
 		key: "1fdv2h"
 	}]
 ];
-var History = createLucideIcon("history", __iconNode$33);
+var History = createLucideIcon("history", __iconNode$35);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/layers.js
 /**
@@ -15452,7 +15922,7 @@ var History = createLucideIcon("history", __iconNode$33);
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$32 = [
+var __iconNode$34 = [
 	["path", {
 		d: "M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z",
 		key: "zw3jo"
@@ -15466,7 +15936,7 @@ var __iconNode$32 = [
 		key: "kqbvx6"
 	}]
 ];
-var Layers = createLucideIcon("layers", __iconNode$32);
+var Layers = createLucideIcon("layers", __iconNode$34);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/layout-grid.js
 /**
@@ -15475,7 +15945,7 @@ var Layers = createLucideIcon("layers", __iconNode$32);
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$31 = [
+var __iconNode$33 = [
 	["rect", {
 		width: "7",
 		height: "7",
@@ -15509,7 +15979,7 @@ var __iconNode$31 = [
 		key: "1bb6yr"
 	}]
 ];
-var LayoutGrid = createLucideIcon("layout-grid", __iconNode$31);
+var LayoutGrid = createLucideIcon("layout-grid", __iconNode$33);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/list-music.js
 /**
@@ -15518,7 +15988,7 @@ var LayoutGrid = createLucideIcon("layout-grid", __iconNode$31);
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$30 = [
+var __iconNode$32 = [
 	["path", {
 		d: "M16 5H3",
 		key: "m91uny"
@@ -15542,7 +16012,7 @@ var __iconNode$30 = [
 		key: "1hluhg"
 	}]
 ];
-var ListMusic = createLucideIcon("list-music", __iconNode$30);
+var ListMusic = createLucideIcon("list-music", __iconNode$32);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/log-out.js
 /**
@@ -15551,7 +16021,7 @@ var ListMusic = createLucideIcon("list-music", __iconNode$30);
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$29 = [
+var __iconNode$31 = [
 	["path", {
 		d: "m16 17 5-5-5-5",
 		key: "1bji2h"
@@ -15565,7 +16035,7 @@ var __iconNode$29 = [
 		key: "1uf3rs"
 	}]
 ];
-var LogOut = createLucideIcon("log-out", __iconNode$29);
+var LogOut = createLucideIcon("log-out", __iconNode$31);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/mic-off.js
 /**
@@ -15574,7 +16044,7 @@ var LogOut = createLucideIcon("log-out", __iconNode$29);
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$28 = [
+var __iconNode$30 = [
 	["path", {
 		d: "M12 19v3",
 		key: "npa21l"
@@ -15600,7 +16070,7 @@ var __iconNode$28 = [
 		key: "r2i35w"
 	}]
 ];
-var MicOff = createLucideIcon("mic-off", __iconNode$28);
+var MicOff = createLucideIcon("mic-off", __iconNode$30);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/mic.js
 /**
@@ -15609,7 +16079,7 @@ var MicOff = createLucideIcon("mic-off", __iconNode$28);
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$27 = [
+var __iconNode$29 = [
 	["path", {
 		d: "M12 19v3",
 		key: "npa21l"
@@ -15627,7 +16097,7 @@ var __iconNode$27 = [
 		key: "s6n7sd"
 	}]
 ];
-var Mic = createLucideIcon("mic", __iconNode$27);
+var Mic = createLucideIcon("mic", __iconNode$29);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/moon.js
 /**
@@ -15636,11 +16106,11 @@ var Mic = createLucideIcon("mic", __iconNode$27);
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$26 = [["path", {
+var __iconNode$28 = [["path", {
 	d: "M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268c.344-.215.825-.004.803.401",
 	key: "kfwtm"
 }]];
-var Moon = createLucideIcon("moon", __iconNode$26);
+var Moon = createLucideIcon("moon", __iconNode$28);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/music.js
 /**
@@ -15649,7 +16119,7 @@ var Moon = createLucideIcon("moon", __iconNode$26);
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$25 = [
+var __iconNode$27 = [
 	["path", {
 		d: "M9 18V5l12-2v13",
 		key: "1jmyc2"
@@ -15667,7 +16137,7 @@ var __iconNode$25 = [
 		key: "1hluhg"
 	}]
 ];
-var Music = createLucideIcon("music", __iconNode$25);
+var Music = createLucideIcon("music", __iconNode$27);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/pause.js
 /**
@@ -15676,7 +16146,7 @@ var Music = createLucideIcon("music", __iconNode$25);
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$24 = [["rect", {
+var __iconNode$26 = [["rect", {
 	x: "14",
 	y: "3",
 	width: "5",
@@ -15691,7 +16161,7 @@ var __iconNode$24 = [["rect", {
 	rx: "1",
 	key: "1wsw3u"
 }]];
-var Pause = createLucideIcon("pause", __iconNode$24);
+var Pause = createLucideIcon("pause", __iconNode$26);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/pen-line.js
 /**
@@ -15700,14 +16170,14 @@ var Pause = createLucideIcon("pause", __iconNode$24);
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$23 = [["path", {
+var __iconNode$25 = [["path", {
 	d: "M13 21h8",
 	key: "1jsn5i"
 }], ["path", {
 	d: "M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z",
 	key: "1a8usu"
 }]];
-var PenLine = createLucideIcon("pen-line", __iconNode$23);
+var PenLine = createLucideIcon("pen-line", __iconNode$25);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/play.js
 /**
@@ -15716,11 +16186,11 @@ var PenLine = createLucideIcon("pen-line", __iconNode$23);
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$22 = [["path", {
+var __iconNode$24 = [["path", {
 	d: "M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z",
 	key: "10ikf1"
 }]];
-var Play = createLucideIcon("play", __iconNode$22);
+var Play = createLucideIcon("play", __iconNode$24);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/plus.js
 /**
@@ -15729,14 +16199,14 @@ var Play = createLucideIcon("play", __iconNode$22);
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$21 = [["path", {
+var __iconNode$23 = [["path", {
 	d: "M5 12h14",
 	key: "1ays0h"
 }], ["path", {
 	d: "M12 5v14",
 	key: "s699le"
 }]];
-var Plus = createLucideIcon("plus", __iconNode$21);
+var Plus = createLucideIcon("plus", __iconNode$23);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/radio.js
 /**
@@ -15745,7 +16215,7 @@ var Plus = createLucideIcon("plus", __iconNode$21);
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$20 = [
+var __iconNode$22 = [
 	["path", {
 		d: "M16.247 7.761a6 6 0 0 1 0 8.478",
 		key: "1fwjs5"
@@ -15769,7 +16239,7 @@ var __iconNode$20 = [
 		key: "1c9p78"
 	}]
 ];
-var Radio = createLucideIcon("radio", __iconNode$20);
+var Radio = createLucideIcon("radio", __iconNode$22);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/refresh-cw.js
 /**
@@ -15778,7 +16248,7 @@ var Radio = createLucideIcon("radio", __iconNode$20);
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$19 = [
+var __iconNode$21 = [
 	["path", {
 		d: "M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8",
 		key: "v9h5vc"
@@ -15796,7 +16266,7 @@ var __iconNode$19 = [
 		key: "1cv678"
 	}]
 ];
-var RefreshCw = createLucideIcon("refresh-cw", __iconNode$19);
+var RefreshCw = createLucideIcon("refresh-cw", __iconNode$21);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/rotate-ccw.js
 /**
@@ -15805,14 +16275,14 @@ var RefreshCw = createLucideIcon("refresh-cw", __iconNode$19);
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$18 = [["path", {
+var __iconNode$20 = [["path", {
 	d: "M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8",
 	key: "1357e3"
 }], ["path", {
 	d: "M3 3v5h5",
 	key: "1xhq8a"
 }]];
-var RotateCcw = createLucideIcon("rotate-ccw", __iconNode$18);
+var RotateCcw = createLucideIcon("rotate-ccw", __iconNode$20);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/save.js
 /**
@@ -15821,7 +16291,7 @@ var RotateCcw = createLucideIcon("rotate-ccw", __iconNode$18);
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$17 = [
+var __iconNode$19 = [
 	["path", {
 		d: "M15.2 3a2 2 0 0 1 1.4.6l3.8 3.8a2 2 0 0 1 .6 1.4V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z",
 		key: "1c8476"
@@ -15835,7 +16305,7 @@ var __iconNode$17 = [
 		key: "t51u73"
 	}]
 ];
-var Save = createLucideIcon("save", __iconNode$17);
+var Save = createLucideIcon("save", __iconNode$19);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/scan-text.js
 /**
@@ -15844,7 +16314,7 @@ var Save = createLucideIcon("save", __iconNode$17);
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$16 = [
+var __iconNode$18 = [
 	["path", {
 		d: "M3 7V5a2 2 0 0 1 2-2h2",
 		key: "aa7l1z"
@@ -15874,7 +16344,7 @@ var __iconNode$16 = [
 		key: "1vyc9m"
 	}]
 ];
-var ScanText = createLucideIcon("scan-text", __iconNode$16);
+var ScanText = createLucideIcon("scan-text", __iconNode$18);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/search.js
 /**
@@ -15883,7 +16353,7 @@ var ScanText = createLucideIcon("scan-text", __iconNode$16);
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$15 = [["path", {
+var __iconNode$17 = [["path", {
 	d: "m21 21-4.34-4.34",
 	key: "14j7rj"
 }], ["circle", {
@@ -15892,7 +16362,7 @@ var __iconNode$15 = [["path", {
 	r: "8",
 	key: "4ej97u"
 }]];
-var Search = createLucideIcon("search", __iconNode$15);
+var Search = createLucideIcon("search", __iconNode$17);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/settings.js
 /**
@@ -15901,7 +16371,7 @@ var Search = createLucideIcon("search", __iconNode$15);
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$14 = [["path", {
+var __iconNode$16 = [["path", {
 	d: "M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915",
 	key: "1i5ecw"
 }], ["circle", {
@@ -15910,7 +16380,7 @@ var __iconNode$14 = [["path", {
 	r: "3",
 	key: "1v7zrd"
 }]];
-var Settings = createLucideIcon("settings", __iconNode$14);
+var Settings = createLucideIcon("settings", __iconNode$16);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/shield-alert.js
 /**
@@ -15919,7 +16389,7 @@ var Settings = createLucideIcon("settings", __iconNode$14);
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$13 = [
+var __iconNode$15 = [
 	["path", {
 		d: "M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z",
 		key: "oel41y"
@@ -15933,7 +16403,7 @@ var __iconNode$13 = [
 		key: "1drbdi"
 	}]
 ];
-var ShieldAlert = createLucideIcon("shield-alert", __iconNode$13);
+var ShieldAlert = createLucideIcon("shield-alert", __iconNode$15);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/shield-check.js
 /**
@@ -15942,14 +16412,14 @@ var ShieldAlert = createLucideIcon("shield-alert", __iconNode$13);
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$12 = [["path", {
+var __iconNode$14 = [["path", {
 	d: "M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z",
 	key: "oel41y"
 }], ["path", {
 	d: "m9 12 2 2 4-4",
 	key: "dzmm74"
 }]];
-var ShieldCheck = createLucideIcon("shield-check", __iconNode$12);
+var ShieldCheck = createLucideIcon("shield-check", __iconNode$14);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/sliders-horizontal.js
 /**
@@ -15958,7 +16428,7 @@ var ShieldCheck = createLucideIcon("shield-check", __iconNode$12);
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$11 = [
+var __iconNode$13 = [
 	["path", {
 		d: "M10 5H3",
 		key: "1qgfaw"
@@ -15996,7 +16466,7 @@ var __iconNode$11 = [
 		key: "a7s4jb"
 	}]
 ];
-var SlidersHorizontal = createLucideIcon("sliders-horizontal", __iconNode$11);
+var SlidersHorizontal = createLucideIcon("sliders-horizontal", __iconNode$13);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/sparkles.js
 /**
@@ -16005,7 +16475,7 @@ var SlidersHorizontal = createLucideIcon("sliders-horizontal", __iconNode$11);
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$10 = [
+var __iconNode$12 = [
 	["path", {
 		d: "M11.017 2.814a1 1 0 0 1 1.966 0l1.051 5.558a2 2 0 0 0 1.594 1.594l5.558 1.051a1 1 0 0 1 0 1.966l-5.558 1.051a2 2 0 0 0-1.594 1.594l-1.051 5.558a1 1 0 0 1-1.966 0l-1.051-5.558a2 2 0 0 0-1.594-1.594l-5.558-1.051a1 1 0 0 1 0-1.966l5.558-1.051a2 2 0 0 0 1.594-1.594z",
 		key: "1s2grr"
@@ -16025,7 +16495,7 @@ var __iconNode$10 = [
 		key: "6kqj1y"
 	}]
 ];
-var Sparkles = createLucideIcon("sparkles", __iconNode$10);
+var Sparkles = createLucideIcon("sparkles", __iconNode$12);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/square.js
 /**
@@ -16034,7 +16504,7 @@ var Sparkles = createLucideIcon("sparkles", __iconNode$10);
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$9 = [["rect", {
+var __iconNode$11 = [["rect", {
 	width: "18",
 	height: "18",
 	x: "3",
@@ -16042,7 +16512,7 @@ var __iconNode$9 = [["rect", {
 	rx: "2",
 	key: "afitv7"
 }]];
-var Square = createLucideIcon("square", __iconNode$9);
+var Square = createLucideIcon("square", __iconNode$11);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/sun.js
 /**
@@ -16051,7 +16521,7 @@ var Square = createLucideIcon("square", __iconNode$9);
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$8 = [
+var __iconNode$10 = [
 	["circle", {
 		cx: "12",
 		cy: "12",
@@ -16091,7 +16561,7 @@ var __iconNode$8 = [
 		key: "1shlcs"
 	}]
 ];
-var Sun = createLucideIcon("sun", __iconNode$8);
+var Sun = createLucideIcon("sun", __iconNode$10);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/trash-2.js
 /**
@@ -16100,7 +16570,7 @@ var Sun = createLucideIcon("sun", __iconNode$8);
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$7 = [
+var __iconNode$9 = [
 	["path", {
 		d: "M10 11v6",
 		key: "nco0om"
@@ -16122,7 +16592,7 @@ var __iconNode$7 = [
 		key: "e791ji"
 	}]
 ];
-var Trash2 = createLucideIcon("trash-2", __iconNode$7);
+var Trash2 = createLucideIcon("trash-2", __iconNode$9);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/triangle-alert.js
 /**
@@ -16131,7 +16601,7 @@ var Trash2 = createLucideIcon("trash-2", __iconNode$7);
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$6 = [
+var __iconNode$8 = [
 	["path", {
 		d: "m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3",
 		key: "wmoenq"
@@ -16145,7 +16615,7 @@ var __iconNode$6 = [
 		key: "p32p05"
 	}]
 ];
-var TriangleAlert = createLucideIcon("triangle-alert", __iconNode$6);
+var TriangleAlert = createLucideIcon("triangle-alert", __iconNode$8);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/upload.js
 /**
@@ -16154,7 +16624,7 @@ var TriangleAlert = createLucideIcon("triangle-alert", __iconNode$6);
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$5 = [
+var __iconNode$7 = [
 	["path", {
 		d: "M12 3v12",
 		key: "1x0j5s"
@@ -16168,7 +16638,7 @@ var __iconNode$5 = [
 		key: "ih7n3h"
 	}]
 ];
-var Upload = createLucideIcon("upload", __iconNode$5);
+var Upload = createLucideIcon("upload", __iconNode$7);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/volume-2.js
 /**
@@ -16177,7 +16647,7 @@ var Upload = createLucideIcon("upload", __iconNode$5);
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var __iconNode$4 = [
+var __iconNode$6 = [
 	["path", {
 		d: "M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z",
 		key: "uqj9uw"
@@ -16191,7 +16661,73 @@ var __iconNode$4 = [
 		key: "ijwkga"
 	}]
 ];
-var Volume2 = createLucideIcon("volume-2", __iconNode$4);
+var Volume2 = createLucideIcon("volume-2", __iconNode$6);
+//#endregion
+//#region node_modules/lucide-react/dist/esm/icons/wifi-off.js
+/**
+* @license lucide-react v0.546.0 - ISC
+*
+* This source code is licensed under the ISC license.
+* See the LICENSE file in the root directory of this source tree.
+*/
+var __iconNode$5 = [
+	["path", {
+		d: "M12 20h.01",
+		key: "zekei9"
+	}],
+	["path", {
+		d: "M8.5 16.429a5 5 0 0 1 7 0",
+		key: "1bycff"
+	}],
+	["path", {
+		d: "M5 12.859a10 10 0 0 1 5.17-2.69",
+		key: "1dl1wf"
+	}],
+	["path", {
+		d: "M19 12.859a10 10 0 0 0-2.007-1.523",
+		key: "4k23kn"
+	}],
+	["path", {
+		d: "M2 8.82a15 15 0 0 1 4.177-2.643",
+		key: "1grhjp"
+	}],
+	["path", {
+		d: "M22 8.82a15 15 0 0 0-11.288-3.764",
+		key: "z3jwby"
+	}],
+	["path", {
+		d: "m2 2 20 20",
+		key: "1ooewy"
+	}]
+];
+var WifiOff = createLucideIcon("wifi-off", __iconNode$5);
+//#endregion
+//#region node_modules/lucide-react/dist/esm/icons/wifi.js
+/**
+* @license lucide-react v0.546.0 - ISC
+*
+* This source code is licensed under the ISC license.
+* See the LICENSE file in the root directory of this source tree.
+*/
+var __iconNode$4 = [
+	["path", {
+		d: "M12 20h.01",
+		key: "zekei9"
+	}],
+	["path", {
+		d: "M2 8.82a15 15 0 0 1 20 0",
+		key: "dnpr2z"
+	}],
+	["path", {
+		d: "M5 12.859a10 10 0 0 1 14 0",
+		key: "1x1e6c"
+	}],
+	["path", {
+		d: "M8.5 16.429a5 5 0 0 1 7 0",
+		key: "1bycff"
+	}]
+];
+var Wifi = createLucideIcon("wifi", __iconNode$4);
 //#endregion
 //#region node_modules/lucide-react/dist/esm/icons/x.js
 /**
@@ -16292,7 +16828,7 @@ var __iconNode = [
 var ZoomOut = createLucideIcon("zoom-out", __iconNode);
 //#endregion
 //#region src/components/StringSelector.tsx
-var StringSelector = ({ instrument, selectedStringId, onSelectString, tunedStringIds, notation, onPlayStringReference }) => {
+var StringSelector = ({ instrument, selectedStringId, autoStringId = null, onSelectString, tunedStringIds, notation, onPlayStringReference }) => {
 	if (instrument.strings.length === 0) return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 		className: "w-full max-w-sm mx-auto px-4 py-2 flex items-center justify-center",
 		children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
@@ -16316,13 +16852,14 @@ var StringSelector = ({ instrument, selectedStringId, onSelectString, tunedStrin
 			className: "flex items-center gap-1.5 overflow-x-auto pb-1 no-scrollbar justify-start sm:justify-center px-1",
 			children: instrument.strings.map((str, idx) => {
 				const isSelected = selectedStringId === str.id;
+				const isAutoActive = selectedStringId === null && autoStringId === str.id;
 				const isTuned = tunedStringIds.has(str.id);
 				const noteLabel = notation === "solfege" ? SOLFEGE_MAP[str.note] || str.note : str.note;
 				return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 					className: "flex-1 min-w-[50px] max-w-[62px] flex flex-col items-center",
 					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 						onClick: () => onSelectString(isSelected ? null : str.id),
-						className: `w-full min-h-[52px] rounded-xl flex flex-col items-center justify-center p-1.5 transition-all relative border ${isSelected ? "bg-emerald-950/60 border-emerald-500 text-white shadow-[0_0_12px_rgba(16,185,129,0.3)] ring-1 ring-emerald-500/50" : isTuned ? "bg-neutral-900/90 border-emerald-600/50 text-emerald-300" : "bg-neutral-900/60 border-neutral-800 text-neutral-300 hover:border-neutral-700 hover:bg-neutral-800/50"}`,
+						className: `w-full min-h-[52px] rounded-xl flex flex-col items-center justify-center p-1.5 transition-all relative border ${isSelected || isAutoActive ? "bg-emerald-950/60 border-emerald-500 text-white shadow-[0_0_12px_rgba(16,185,129,0.3)] ring-1 ring-emerald-500/50" : isTuned ? "bg-neutral-900/90 border-emerald-600/50 text-emerald-300" : "bg-neutral-900/60 border-neutral-800 text-neutral-300 hover:border-neutral-700 hover:bg-neutral-800/50"}`,
 						"aria-label": `Corde ${instrument.strings.length - idx}: ${noteLabel}${str.octave}`,
 						children: [
 							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
@@ -16357,13 +16894,22 @@ var StringSelector = ({ instrument, selectedStringId, onSelectString, tunedStrin
 };
 //#endregion
 //#region src/components/InteractiveInstrumentTuner.tsx
-var InteractiveInstrumentTuner = ({ currentInstrument, pitchResult, isListening, settings, selectedStringId, onSelectString, tunedStringIds, onPlayStringReference, selectedCapoFret }) => {
-	const [animTime, setAnimTime] = (0, import_react.useState)(0);
-	const animFrameRef = (0, import_react.useRef)(null);
+var InteractiveInstrumentTuner = ({ currentInstrument, pitchResult, isListening, settings, selectedStringId, autoStringId = null, onSelectString, tunedStringIds, onPlayStringReference, selectedCapoFret, livePitchRef }) => {
+	const needleRef = (0, import_react.useRef)(null);
+	const needleAngleRef = (0, import_react.useRef)(0);
+	const activeStringPathRef = (0, import_react.useRef)(null);
+	const stringGeoRef = (0, import_react.useRef)({
+		postX: 135,
+		pegY: 55,
+		nutSlotX: 134,
+		isVibrating: false,
+		volume: 0
+	});
 	const strings = currentInstrument.strings;
 	const isChromatic = strings.length === 0;
 	const activeString = import_react.useMemo(() => {
 		if (selectedStringId) return strings.find((s) => s.id === selectedStringId) || null;
+		if (autoStringId) return strings.find((s) => s.id === autoStringId) || null;
 		if (!pitchResult || pitchResult.clarity < .35) return null;
 		let closest = null;
 		for (const str of strings) if (str.note === pitchResult.note) {
@@ -16374,34 +16920,47 @@ var InteractiveInstrumentTuner = ({ currentInstrument, pitchResult, isListening,
 		return closest || strings[0] || null;
 	}, [
 		selectedStringId,
+		autoStringId,
 		pitchResult,
 		strings
 	]);
-	(0, import_react.useEffect)(() => {
-		if (isListening && pitchResult && pitchResult.volume > .01) {
-			const loop = (t) => {
-				setAnimTime(t * .02);
-				animFrameRef.current = requestAnimationFrame(loop);
-			};
-			animFrameRef.current = requestAnimationFrame(loop);
-		} else {
-			setAnimTime(0);
-			if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
-		}
-		return () => {
-			if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
-		};
-	}, [isListening, pitchResult]);
 	const effectiveCents = pitchResult ? Math.max(-50, Math.min(50, pitchResult.cents)) : 0;
 	const inTune = pitchResult ? Math.abs(pitchResult.cents) <= settings.toleranceCents : false;
 	const clarity = pitchResult?.clarity ?? 0;
-	const isSignalActive = isListening && clarity > .25;
-	const needleAngle = effectiveCents / 50 * 45;
+	const isSignalActive = isListening && pitchResult !== null && clarity > .25;
+	const trend = pitchResult?.trendCentsPerSec ?? 0;
+	const targetCentsRef = (0, import_react.useRef)(0);
+	const isSignalActiveRef = (0, import_react.useRef)(false);
+	targetCentsRef.current = effectiveCents;
+	isSignalActiveRef.current = isSignalActive;
+	(0, import_react.useEffect)(() => {
+		let rafId = 0;
+		const tick = (t) => {
+			rafId = requestAnimationFrame(tick);
+			const liveCents = livePitchRef?.current && isSignalActiveRef.current ? livePitchRef.current.cents : targetCentsRef.current;
+			const diff = (isSignalActiveRef.current ? Math.max(-50, Math.min(50, liveCents)) : 0) / 50 * 45 - needleAngleRef.current;
+			needleAngleRef.current += Math.abs(diff) < .04 ? diff : diff * .44;
+			if (needleRef.current) needleRef.current.setAttribute("transform", `rotate(${needleAngleRef.current.toFixed(2)} 0 10)`);
+			const geo = stringGeoRef.current;
+			if (activeStringPathRef.current) {
+				if (geo.isVibrating) {
+					const animTime = t * .025;
+					const amp = Math.min(4.8, geo.volume * 60 + 1.4);
+					const p1X = (geo.nutSlotX + Math.sin(animTime) * amp).toFixed(2);
+					const p2X = (geo.nutSlotX - Math.sin(animTime * 1.2) * amp).toFixed(2);
+					const p3X = (geo.nutSlotX + Math.sin(animTime * 1.4) * (amp * .7)).toFixed(2);
+					activeStringPathRef.current.setAttribute("d", `M ${geo.postX} ${geo.pegY} L ${geo.nutSlotX} 202 Q ${p1X} 260, ${geo.nutSlotX} 300 Q ${p2X} 360, ${p3X} 400 L ${geo.nutSlotX} 440`);
+				} else activeStringPathRef.current.setAttribute("d", `M ${geo.postX} ${geo.pegY} L ${geo.nutSlotX} 202 L ${geo.nutSlotX} 440`);
+			}
+		};
+		rafId = requestAnimationFrame(tick);
+		return () => cancelAnimationFrame(rafId);
+	}, [livePitchRef]);
 	const displayNote = pitchResult ? settings.notation === "solfege" ? pitchResult.solfege : pitchResult.note : "--";
 	const displayOctave = pitchResult?.octave ?? "";
 	const getTuningGuidance = () => {
 		if (!isSignalActive) return {
-			text: isListening ? "Faites sonner une corde..." : "Microphone arrêté",
+			text: isListening ? "Écoute continue... faites sonner une corde" : "Microphone arrêté",
 			status: "idle",
 			color: "text-neutral-400"
 		};
@@ -16411,18 +16970,19 @@ var InteractiveInstrumentTuner = ({ currentInstrument, pitchResult, isListening,
 			color: "text-emerald-400 font-bold"
 		};
 		if (effectiveCents < -settings.toleranceCents) return {
-			text: `TROP BAS (${effectiveCents.toFixed(1)} cts) ➔ Serrez / Montez la corde`,
+			text: `TROP BAS (${effectiveCents.toFixed(1)} ¢) ➔ Tendre / Monter`,
 			status: "flat",
 			color: "text-amber-400 font-bold"
 		};
 		return {
-			text: `TROP HAUT (+${effectiveCents.toFixed(1)} cts) ➔ Desserrez / Baissez la corde`,
+			text: `TROP HAUT (+${effectiveCents.toFixed(1)} ¢) ➔ Détendre / Baisser`,
 			status: "sharp",
 			color: "text-rose-400 font-bold"
 		};
 	};
 	const guidance = getTuningGuidance();
 	const tunedCount = strings.filter((s) => tunedStringIds.has(s.id)).length;
+	const trendText = !isSignalActive ? null : trend > 4 ? "↑ Tonalité monte" : trend < -4 ? "↓ Tonalité descend" : "● Stable";
 	return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 		className: "w-full max-w-lg mx-auto bg-neutral-950 border border-neutral-800 rounded-3xl p-3.5 sm:p-4 shadow-2xl relative overflow-hidden backdrop-blur-md",
 		children: [
@@ -16568,8 +17128,8 @@ var InteractiveInstrumentTuner = ({ currentInstrument, pitchResult, isListening,
 							})] }, c);
 						}),
 						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("g", {
-							transform: `rotate(${needleAngle} 0 10)`,
-							className: "transition-transform duration-75",
+							ref: needleRef,
+							transform: "rotate(0 0 10)",
 							children: [
 								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("line", {
 									x1: "0",
@@ -16583,7 +17143,7 @@ var InteractiveInstrumentTuner = ({ currentInstrument, pitchResult, isListening,
 								}),
 								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("circle", {
 									cx: "0",
-									y: "10",
+									cy: "10",
 									r: "6",
 									fill: "#171717",
 									stroke: inTune ? "#10b981" : "#525252",
@@ -16591,7 +17151,7 @@ var InteractiveInstrumentTuner = ({ currentInstrument, pitchResult, isListening,
 								}),
 								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("circle", {
 									cx: "0",
-									y: "10",
+									cy: "10",
 									r: "2.5",
 									fill: inTune ? "#10b981" : "#a3a3a3"
 								})
@@ -16612,18 +17172,18 @@ var InteractiveInstrumentTuner = ({ currentInstrument, pitchResult, isListening,
 					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 						className: "flex items-center gap-2 mt-0.5",
 						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-							className: `text-xs font-mono font-bold px-2 py-0.5 rounded-full border ${inTune ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/40" : isSignalActive ? effectiveCents < 0 ? "bg-amber-500/20 text-amber-300 border-amber-500/40" : "bg-rose-500/20 text-rose-300 border-rose-500/40" : "bg-neutral-850 text-neutral-400 border-neutral-700"}`,
+							className: `text-xs font-mono font-bold px-2 py-0.5 rounded-full border tabular-nums ${inTune ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/40" : isSignalActive ? effectiveCents < 0 ? "bg-amber-500/20 text-amber-300 border-amber-500/40" : "bg-rose-500/20 text-rose-300 border-rose-500/40" : "bg-neutral-850 text-neutral-400 border-neutral-700"}`,
 							children: isSignalActive ? `${effectiveCents > 0 ? "+" : ""}${effectiveCents.toFixed(1)} cts` : "0.0 cts"
 						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-							className: "text-xs font-mono text-neutral-400",
+							className: "text-xs font-mono text-neutral-400 tabular-nums",
 							children: pitchResult?.frequency ? `${pitchResult.frequency.toFixed(1)} Hz` : "-- Hz"
 						})]
 					})]
 				})]
 			}),
-			/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-				className: "my-2 py-1.5 border-y border-neutral-850 text-center",
-				children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				className: "my-2 py-1.5 border-y border-neutral-850 text-center space-y-1",
+				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 					className: `text-xs flex items-center justify-center gap-1.5 transition-all ${guidance.color}`,
 					children: [
 						guidance.status === "intune" && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Sparkles, { className: "w-3.5 h-3.5 text-emerald-400 fill-current" }),
@@ -16631,7 +17191,17 @@ var InteractiveInstrumentTuner = ({ currentInstrument, pitchResult, isListening,
 						guidance.status === "sharp" && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ArrowDown, { className: "w-3.5 h-3.5 text-rose-400 animate-bounce" }),
 						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: guidance.text })
 					]
-				})
+				}), trendText && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "text-[10px] font-mono text-neutral-400",
+					children: [
+						"Mouvement détecté :",
+						" ",
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+							className: trend > 4 ? "text-amber-300 font-bold" : trend < -4 ? "text-sky-300 font-bold" : "text-emerald-300 font-semibold",
+							children: trendText
+						})
+					]
+				})]
 			}),
 			!isChromatic ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 				className: "w-full relative overflow-hidden",
@@ -16855,15 +17425,14 @@ var InteractiveInstrumentTuner = ({ currentInstrument, pitchResult, isListening,
 									const noteLabel = settings.notation === "solfege" ? SOLFEGE_MAP[str.note] || str.note : str.note;
 									const strokeWidth = 1 + (totalStrings - 1 - idx) * .45;
 									const baseColor = idx < 3 ? "#d97706" : "#e2e8f0";
-									let stringPath = `M ${postX} ${pegY} L ${nutSlotX} 202 L ${nutSlotX} 440`;
-									if (isCurrentActive && isSignalActive) {
-										const amp = Math.min(4.5, (pitchResult?.volume ?? .05) * 45 + 1.2);
-										stringPath = `M ${postX} ${pegY} 
-                                L ${nutSlotX} 202 
-                                Q ${nutSlotX + Math.sin(animTime) * amp} 260, ${nutSlotX} 300 
-                                Q ${nutSlotX - Math.sin(animTime * 1.2) * amp} 360, ${nutSlotX + Math.sin(animTime * 1.4) * (amp * .7)} 400 
-                                L ${nutSlotX} 440`;
-									}
+									const stringPath = `M ${postX} ${pegY} L ${nutSlotX} 202 L ${nutSlotX} 440`;
+									if (isCurrentActive) stringGeoRef.current = {
+										postX,
+										pegY,
+										nutSlotX,
+										isVibrating: isSignalActive && (pitchResult?.volume ?? 0) > 2e-4,
+										volume: pitchResult?.volume ?? .02
+									};
 									return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("g", {
 										className: "transition-all cursor-pointer",
 										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("g", {
@@ -16941,6 +17510,7 @@ var InteractiveInstrumentTuner = ({ currentInstrument, pitchResult, isListening,
 												})
 											]
 										}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("path", {
+											ref: isCurrentActive ? activeStringPathRef : void 0,
 											d: stringPath,
 											fill: "none",
 											stroke: isCurrentActive ? inTune ? "#10b981" : effectiveCents < 0 ? "#f59e0b" : "#f43f5e" : baseColor,
@@ -16957,6 +17527,7 @@ var InteractiveInstrumentTuner = ({ currentInstrument, pitchResult, isListening,
 						className: "relative z-10 flex items-center justify-between gap-1.5 pt-2 border-t border-neutral-900 mt-1",
 						children: strings.map((str, idx) => {
 							const isSelected = selectedStringId === str.id;
+							const isAutoActive = selectedStringId === null && autoStringId === str.id;
 							const isTuned = tunedStringIds.has(str.id);
 							const noteLabel = settings.notation === "solfege" ? SOLFEGE_MAP[str.note] || str.note : str.note;
 							return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
@@ -16964,7 +17535,7 @@ var InteractiveInstrumentTuner = ({ currentInstrument, pitchResult, isListening,
 									onSelectString(isSelected ? null : str.id);
 									onPlayStringReference(str);
 								},
-								className: `flex-1 py-1 px-1 rounded-xl border text-center transition-all min-h-[40px] flex flex-col items-center justify-center ${isSelected ? "bg-emerald-500/20 border-emerald-400 text-emerald-300 font-bold shadow-md shadow-emerald-500/20" : isTuned ? "bg-neutral-900/90 border-emerald-600/40 text-emerald-300" : "bg-neutral-900/60 border-neutral-800 text-neutral-300 hover:border-neutral-700"}`,
+								className: `flex-1 py-1 px-1 rounded-xl border text-center transition-all min-h-[40px] flex flex-col items-center justify-center ${isSelected || isAutoActive ? "bg-emerald-500/20 border-emerald-400 text-emerald-300 font-bold shadow-md shadow-emerald-500/20" : isTuned ? "bg-neutral-900/90 border-emerald-600/40 text-emerald-300" : "bg-neutral-900/60 border-neutral-800 text-neutral-300 hover:border-neutral-700"}`,
 								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
 									className: "text-[9px] font-mono text-neutral-500 leading-none",
 									children: ["#", strings.length - idx]
@@ -16991,13 +17562,15 @@ var InteractiveInstrumentTuner = ({ currentInstrument, pitchResult, isListening,
 };
 //#endregion
 //#region src/components/TunerDisplay.tsx
-var TunerDisplay = ({ isListening, onToggleListening, pitchResult, settings, currentInstrument, selectedStringId, onSelectString, tunedStringIds, onPlayStringReference, onOpenInstrumentSheet, onOpenTemperamentSheet, onOpenTranspositionSheet, onOpenToneGenSheet, onOpenJournalSheet, onOpenChordLibrary, onOpenChordChart, onOpenScaleLibrary, onOpenStudio, onOpenMetronome, onOpenSettings, onSaveCurrentSession, canSaveCurrentSession, hasMicPermissionError, onSimulateSound, selectedCapoFret, mediaStream, googleUser = null, hasUpdateAvailable = false }) => {
+var TunerDisplay = ({ isListening, onToggleListening, pitchResult, livePitchRef, settings, currentInstrument, selectedStringId, autoStringId = null, onSelectString, tunedStringIds, onPlayStringReference, onOpenInstrumentSheet, onOpenTemperamentSheet, onOpenTranspositionSheet, onOpenToneGenSheet, onOpenChordLibrary, onOpenChordChart, onOpenScaleLibrary, onOpenStudio, onOpenMetronome, onOpenSettings, onSaveCurrentSession, canSaveCurrentSession, hasMicPermissionError, onSimulateSound, selectedCapoFret, googleUser = null, hasUpdateAvailable = false, offlineSync }) => {
 	const [displayView, setDisplayView] = (0, import_react.useState)("instrument");
 	const currentTemp = getTemperamentById(settings.temperamentId);
 	const activeRootLabel = settings.notation === "solfege" ? SOLFEGE_MAP[settings.temperamentRoot] : settings.temperamentRoot;
 	const activeTransInst = TRANSPOSING_INSTRUMENTS.find((i) => i.id === settings.transpositionInstrumentId) || TRANSPOSING_INSTRUMENTS[0];
 	const hasTransposition = activeTransInst.semitonesFromConcert !== 0 || selectedCapoFret > 0;
 	const isActive = isListening && pitchResult !== null && pitchResult.frequency > 0;
+	const pendingCount = offlineSync?.pendingCount || 0;
+	const isOnline = offlineSync?.isOnline ?? true;
 	return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 		className: "flex flex-col min-h-[calc(100vh-4rem)] max-w-lg md:max-w-2xl mx-auto w-full px-3 sm:px-5 pt-safe-header pb-24",
 		children: [
@@ -17066,13 +17639,20 @@ var TunerDisplay = ({ isListening, onToggleListening, pitchResult, settings, cur
 						}),
 						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 							onClick: onOpenSettings,
-							className: `min-h-[36px] px-2 rounded-xl flex items-center justify-center gap-1 border transition-colors ${googleUser ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-300" : "bg-neutral-900 border-neutral-800 text-neutral-400 hover:text-white"}`,
-							title: googleUser ? `Connecté : ${googleUser.email || "Google Drive"}` : "Connexion Google & Mises à jour",
+							className: `relative min-h-[36px] px-2 rounded-xl flex items-center justify-center gap-1 border transition-colors ${!isOnline ? "bg-amber-500/10 border-amber-500/30 text-amber-300" : googleUser ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-300" : "bg-neutral-900 border-neutral-800 text-neutral-400 hover:text-white"}`,
+							title: !isOnline ? "Mode hors-ligne (données locales actives)" : googleUser ? `Connecté : ${googleUser.email || "Google Drive"}` : "Connexion Google Drive & Hors-ligne",
 							"aria-label": "Compte Google",
-							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Cloud, { className: "w-3.5 h-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-								className: "text-[10px] font-bold hidden sm:inline",
-								children: googleUser ? "Drive" : "Compte"
-							})]
+							children: [
+								!isOnline ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(WifiOff, { className: "w-3.5 h-3.5" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Cloud, { className: "w-3.5 h-3.5" }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+									className: "text-[10px] font-bold hidden sm:inline",
+									children: !isOnline ? "Hors-ligne" : googleUser ? "Drive" : "Compte"
+								}),
+								pendingCount > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+									className: "absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-amber-500 text-neutral-950 text-[9px] font-black flex items-center justify-center",
+									children: pendingCount > 9 ? "9+" : pendingCount
+								})
+							]
 						}),
 						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 							onClick: onOpenSettings,
@@ -17082,6 +17662,20 @@ var TunerDisplay = ({ isListening, onToggleListening, pitchResult, settings, cur
 							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Settings, { className: "w-4 h-4" }), hasUpdateAvailable && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-sky-400 animate-ping" })]
 						})
 					]
+				})]
+			}),
+			googleUser && pendingCount > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+				onClick: onOpenSettings,
+				className: `mb-2.5 px-3 py-1.5 rounded-xl border flex items-center justify-between text-[11px] transition-colors text-left ${isOnline ? "bg-sky-950/40 border-sky-500/35 text-sky-200 hover:bg-sky-950/60" : "bg-amber-950/35 border-amber-500/30 text-amber-200"}`,
+				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+					className: "flex items-center gap-1.5 truncate",
+					children: [isOnline ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Wifi, { className: "w-3.5 h-3.5 text-sky-400 shrink-0" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(WifiOff, { className: "w-3.5 h-3.5 text-amber-400 shrink-0" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+						className: "truncate",
+						children: isOnline ? `${offlineSync?.networkLabel || "Connecté"} · ${pendingCount} ajout(s)/modif(s) prêts à synchroniser` : `Hors-ligne · ${pendingCount} modif(s) sauvegardées localement`
+					})]
+				}), isOnline && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+					className: "flex items-center gap-1 text-[10px] font-bold text-sky-300 shrink-0 ml-2",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(RefreshCw, { className: "w-3 h-3" }), "Synchroniser"]
 				})]
 			}),
 			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
@@ -17146,7 +17740,7 @@ var TunerDisplay = ({ isListening, onToggleListening, pitchResult, settings, cur
 						}),
 						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
 							className: "mt-0.5 text-neutral-300",
-							children: "Veuillez autoriser l'accès au microphone dans votre navigateur pour détecter les vibrations de l'instrument."
+							children: "Veuillez autoriser l'accès au microphone dans votre navigateur ou sur votre mobile pour détecter l'instrument en continu."
 						}),
 						onSimulateSound && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 							onClick: onSimulateSound,
@@ -17195,9 +17789,11 @@ var TunerDisplay = ({ isListening, onToggleListening, pitchResult, settings, cur
 				children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(InteractiveInstrumentTuner, {
 					currentInstrument,
 					pitchResult,
+					livePitchRef,
 					isListening,
 					settings,
 					selectedStringId,
+					autoStringId,
 					onSelectString,
 					tunedStringIds,
 					onPlayStringReference,
@@ -17215,7 +17811,10 @@ var TunerDisplay = ({ isListening, onToggleListening, pitchResult, settings, cur
 					solfege: pitchResult?.solfege ?? "La",
 					frequency: pitchResult?.frequency ?? 0,
 					targetFrequency: pitchResult?.targetFrequency ?? 440,
-					notation: settings.notation
+					notation: settings.notation,
+					trendCentsPerSec: pitchResult?.trendCentsPerSec ?? 0,
+					isHolding: pitchResult?.isHolding ?? false,
+					livePitchRef
 				}), (settings.displayMode === "strobe" || settings.displayMode === "both") && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 					className: "w-full mt-3",
 					children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(StrobeVisualizer, {
@@ -17229,6 +17828,7 @@ var TunerDisplay = ({ isListening, onToggleListening, pitchResult, settings, cur
 				children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(StringSelector, {
 					instrument: currentInstrument,
 					selectedStringId,
+					autoStringId,
 					onSelectString,
 					tunedStringIds,
 					notation: settings.notation,
@@ -17244,7 +17844,7 @@ var TunerDisplay = ({ isListening, onToggleListening, pitchResult, settings, cur
 					children: isListening ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(MicOff, { className: "w-5 h-5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Arrêter l'écoute" })] }) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Mic, { className: "w-5 h-5 animate-bounce" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Activer l'accordeur (Microphone)" })] })
 				}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
 					className: "text-[11px] text-neutral-500 mt-2 font-mono",
-					children: isListening ? "Faites sonner une corde ou jouez une note" : "Appuyez pour lancer la détection acoustique"
+					children: isListening ? "Écoute continue ultra-sensible active" : "Appuyez pour lancer la détection acoustique"
 				})]
 			})
 		]
@@ -20407,15 +21007,15 @@ function registerVersion(libraryKeyOrName, version, variant) {
 * See the License for the specific language governing permissions and
 * limitations under the License.
 */
-var DB_NAME$2 = "firebase-heartbeat-database";
+var DB_NAME$1 = "firebase-heartbeat-database";
 var DB_VERSION$1 = 1;
-var STORE_NAME$1 = "firebase-heartbeat-store";
+var STORE_NAME = "firebase-heartbeat-store";
 var dbPromise = null;
 function getDbPromise() {
-	if (!dbPromise) dbPromise = openDB(DB_NAME$2, DB_VERSION$1, { upgrade: (db, oldVersion) => {
+	if (!dbPromise) dbPromise = openDB(DB_NAME$1, DB_VERSION$1, { upgrade: (db, oldVersion) => {
 		switch (oldVersion) {
 			case 0: try {
-				db.createObjectStore(STORE_NAME$1);
+				db.createObjectStore(STORE_NAME);
 			} catch (e) {
 				console.warn(e);
 			}
@@ -20427,8 +21027,8 @@ function getDbPromise() {
 }
 async function readHeartbeatsFromIndexedDB(app) {
 	try {
-		const tx = (await getDbPromise()).transaction(STORE_NAME$1);
-		const result = await tx.objectStore(STORE_NAME$1).get(computeKey(app));
+		const tx = (await getDbPromise()).transaction(STORE_NAME);
+		const result = await tx.objectStore(STORE_NAME).get(computeKey(app));
 		await tx.done;
 		return result;
 	} catch (e) {
@@ -20441,8 +21041,8 @@ async function readHeartbeatsFromIndexedDB(app) {
 }
 async function writeHeartbeatsToIndexedDB(app, heartbeatObject) {
 	try {
-		const tx = (await getDbPromise()).transaction(STORE_NAME$1, "readwrite");
-		await tx.objectStore(STORE_NAME$1).put(heartbeatObject, computeKey(app));
+		const tx = (await getDbPromise()).transaction(STORE_NAME, "readwrite");
+		await tx.objectStore(STORE_NAME).put(heartbeatObject, computeKey(app));
 		await tx.done;
 	} catch (e) {
 		if (e instanceof FirebaseError) logger.warn(e.message);
@@ -25733,7 +26333,7 @@ function _getWorkerGlobalScope() {
 * See the License for the specific language governing permissions and
 * limitations under the License.
 */
-var DB_NAME$1 = "firebaseLocalStorageDb";
+var DB_NAME = "firebaseLocalStorageDb";
 var DB_VERSION = 1;
 var DB_OBJECTSTORE_NAME = "firebaseLocalStorage";
 var DB_DATA_KEYPATH = "fbase_key";
@@ -25797,10 +26397,10 @@ function getObjectStore(db, isReadWrite) {
 	return db.transaction([DB_OBJECTSTORE_NAME], isReadWrite ? "readwrite" : "readonly").objectStore(DB_OBJECTSTORE_NAME);
 }
 function _deleteDatabase() {
-	return new DBPromise(indexedDB.deleteDatabase(DB_NAME$1)).toPromise();
+	return new DBPromise(indexedDB.deleteDatabase(DB_NAME)).toPromise();
 }
 function _openDatabase() {
-	const request = indexedDB.open(DB_NAME$1, DB_VERSION);
+	const request = indexedDB.open(DB_NAME, DB_VERSION);
 	return new Promise((resolve, reject) => {
 		let settled = false;
 		const timer = setTimeout(() => {
@@ -27851,6 +28451,8 @@ var firebase_applet_config_default = {
 //#region src/utils/googleDriveSync.ts
 var DRIVE_APPDATA_SCOPE = "https://www.googleapis.com/auth/drive.appdata";
 var BACKUP_FILE_NAME = "accordeur-virtuose-user-data.json";
+var TAKE_FILE_PREFIX = "accordeur-take-";
+var TAKE_FILE_SUFFIX = ".audio";
 var app = getApps().length > 0 ? getApps()[0] : initializeApp(firebase_applet_config_default);
 var auth = getAuth(app);
 var provider = new GoogleAuthProvider();
@@ -27908,6 +28510,18 @@ async function ensureFreshToken() {
 	if (cachedAccessToken) return cachedAccessToken;
 	return (await signInWithGoogleDrive()).accessToken;
 }
+async function listAppDataFiles(token) {
+	const response = await fetch("https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&pageSize=100&fields=files(id,name,modifiedTime,size)&orderBy=modifiedTime desc", { headers: { Authorization: `Bearer ${token}` } });
+	if (response.status === 401) {
+		cachedAccessToken = null;
+		throw new Error("Session Google Drive expirée. Veuillez vous reconnecter.");
+	}
+	if (!response.ok) {
+		const errText = await response.text();
+		throw new Error(`Erreur Google Drive (${response.status}): ${errText}`);
+	}
+	return (await response.json()).files || [];
+}
 /**
 * Find the app's private backup file in the user's Google Drive appDataFolder
 */
@@ -27926,12 +28540,44 @@ async function getDriveBackupMetadata(tokenOverride) {
 	const files = (await response.json()).files || [];
 	return files.length > 0 ? files[0] : null;
 }
+async function uploadAudioTakeToDrive(recordingId, blob, token) {
+	const metadata = {
+		name: `${TAKE_FILE_PREFIX}${recordingId}${TAKE_FILE_SUFFIX}`,
+		parents: ["appDataFolder"],
+		mimeType: blob.type || "audio/webm"
+	};
+	const form = new FormData();
+	form.append("metadata", new Blob([JSON.stringify(metadata)], { type: "application/json" }));
+	form.append("file", blob);
+	const response = await fetch("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name", {
+		method: "POST",
+		headers: { Authorization: `Bearer ${token}` },
+		body: form
+	});
+	if (response.status === 401) {
+		cachedAccessToken = null;
+		throw new Error("Session Google Drive expirée. Veuillez vous reconnecter.");
+	}
+	if (!response.ok) {
+		const errText = await response.text();
+		throw new Error(`Échec envoi audio Drive (${response.status}): ${errText}`);
+	}
+}
+async function downloadAudioTakeFromDrive(fileId, token) {
+	const response = await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`, { headers: { Authorization: `Bearer ${token}` } });
+	if (response.status === 401) {
+		cachedAccessToken = null;
+		throw new Error("Session Google Drive expirée. Veuillez vous reconnecter.");
+	}
+	if (!response.ok) throw new Error(`Échec téléchargement audio Drive (${response.status})`);
+	return await response.blob();
+}
 /**
-* Save/Update all user data (tabs, lyrics, custom tunings, logs, settings) directly to user's Google Drive appDataFolder
+* Save/Update user data JSON directly to user's Google Drive appDataFolder
 */
-async function uploadUserBackupToDrive(payload, tokenOverride) {
+async function uploadUserBackupToDrive(payload, tokenOverride, existingMeta) {
 	const token = tokenOverride || await ensureFreshToken();
-	const existing = await getDriveBackupMetadata(token);
+	const existing = existingMeta !== void 0 ? existingMeta : await getDriveBackupMetadata(token);
 	const metadata = existing ? {
 		name: BACKUP_FILE_NAME,
 		mimeType: "application/json"
@@ -27983,7 +28629,84 @@ async function downloadUserBackupFromDrive(tokenOverride) {
 	};
 }
 /**
-* Delete user's backup file from Google Drive appDataFolder
+* Full bidirectional synchronization between local offline storage (IndexedDB/localStorage)
+* and the user's personal Google Drive appDataFolder (tabs, lyrics, tunings, logs, settings, and studio recordings).
+*/
+async function performFullBidirectionalDriveSync(localSettings, localInstrumentId, tokenOverride) {
+	const token = tokenOverride || await ensureFreshToken();
+	const allDriveFiles = await listAppDataFiles(token);
+	const mainFile = allDriveFiles.find((f) => f.name === BACKUP_FILE_NAME) || null;
+	const remoteTakeMap = /* @__PURE__ */ new Map();
+	for (const f of allDriveFiles) if (f.name.startsWith(TAKE_FILE_PREFIX) && f.name.endsWith(TAKE_FILE_SUFFIX)) {
+		const recId = f.name.slice(15, f.name.length - 6);
+		remoteTakeMap.set(recId, f);
+	}
+	let remotePayload = null;
+	if (mainFile) {
+		const res = await fetch(`https://www.googleapis.com/drive/v3/files/${mainFile.id}?alt=media`, { headers: { Authorization: `Bearer ${token}` } });
+		if (res.ok) remotePayload = await res.json();
+	}
+	const mergeRes = await tunerDatabase.mergeCloudSyncPayload(remotePayload, localSettings, localInstrumentId);
+	const deletedRecIds = new Set(mergeRes.mergedPayload.deletedRecordingIds || []);
+	const localTakeIds = new Set(await sessionRecorderDB.getAllAudioTakeIds());
+	let uploadedTakesCount = 0;
+	let downloadedTakesCount = 0;
+	for (const [recId, fileMeta] of remoteTakeMap.entries()) if (deletedRecIds.has(recId)) {
+		await deleteUserBackupFromDrive(fileMeta.id, token);
+		remoteTakeMap.delete(recId);
+	}
+	for (const rec of mergeRes.mergedPayload.recordings || []) {
+		const hasLocal = localTakeIds.has(rec.id);
+		const remoteFile = remoteTakeMap.get(rec.id);
+		if (hasLocal && !remoteFile) {
+			const blob = await sessionRecorderDB.getAudioTake(rec.id);
+			if (blob) {
+				await uploadAudioTakeToDrive(rec.id, blob, token);
+				uploadedTakesCount++;
+			}
+		} else if (!hasLocal && remoteFile) {
+			const blob = await downloadAudioTakeFromDrive(remoteFile.id, token);
+			await sessionRecorderDB.saveAudioTake(rec.id, blob);
+			downloadedTakesCount++;
+		}
+	}
+	const savedMeta = await uploadUserBackupToDrive(mergeRes.mergedPayload, token, mainFile);
+	offlineSyncManager.markSynced(savedMeta.modifiedTime || (/* @__PURE__ */ new Date()).toISOString());
+	return {
+		metadata: savedMeta,
+		mergedPayload: mergeRes.mergedPayload,
+		songsCount: mergeRes.songsCount,
+		instrumentsCount: mergeRes.instrumentsCount,
+		sessionsCount: mergeRes.sessionsCount,
+		recordingsCount: mergeRes.recordingsCount,
+		uploadedTakesCount,
+		downloadedTakesCount
+	};
+}
+/**
+* Also download all remote audio takes when user explicitly restores from Google Drive
+*/
+async function restoreAudioTakesFromDrive(recordingIds, tokenOverride) {
+	const token = tokenOverride || await ensureFreshToken();
+	const allDriveFiles = await listAppDataFiles(token);
+	const remoteTakeMap = /* @__PURE__ */ new Map();
+	for (const f of allDriveFiles) if (f.name.startsWith(TAKE_FILE_PREFIX) && f.name.endsWith(TAKE_FILE_SUFFIX)) {
+		const recId = f.name.slice(15, f.name.length - 6);
+		remoteTakeMap.set(recId, f);
+	}
+	let restored = 0;
+	for (const recId of recordingIds) {
+		const fileMeta = remoteTakeMap.get(recId);
+		if (fileMeta) {
+			const blob = await downloadAudioTakeFromDrive(fileMeta.id, token);
+			await sessionRecorderDB.saveAudioTake(recId, blob);
+			restored++;
+		}
+	}
+	return restored;
+}
+/**
+* Delete user's backup file (and audio takes) from Google Drive appDataFolder
 */
 async function deleteUserBackupFromDrive(fileId, tokenOverride) {
 	const token = tokenOverride || await ensureFreshToken();
@@ -27999,6 +28722,11 @@ async function deleteUserBackupFromDrive(fileId, tokenOverride) {
 		const errText = await response.text();
 		throw new Error(`Échec suppression Google Drive (${response.status}): ${errText}`);
 	}
+}
+async function deleteAllDriveAppData(tokenOverride) {
+	const token = tokenOverride || await ensureFreshToken();
+	const files = await listAppDataFiles(token);
+	for (const file of files) await deleteUserBackupFromDrive(file.id, token);
 }
 //#endregion
 //#region node_modules/@capacitor/core/dist/index.js
@@ -28453,25 +29181,32 @@ var CapacitorHttp = registerPlugin("CapacitorHttp", { web: () => new CapacitorHt
 //#region src/utils/githubUpdater.ts
 var GITHUB_REPO_STORAGE_KEY = "accordeur_virtuose_github_repo";
 var GithubOta = registerPlugin("GithubOta");
-function getDefaultGithubRepo() {
-	try {
-		const saved = localStorage.getItem(GITHUB_REPO_STORAGE_KEY)?.trim();
-		if (saved) return saved;
-	} catch {}
-	return "Beauparlant224/Accordeur-Virtuose";
+var DEFAULT_GITHUB_REPO = "Gavosta/Accordeur-Virtuose";
+var DEFAULT_APP_VERSION = "1.0.0";
+function sanitizeRepo(raw) {
+	if (!raw) return null;
+	const trimmed = raw.trim().replace(/^https?:\/\/github\.com\//i, "").replace(/\.git$/i, "").replace(/\/releases.*$/i, "").replace(/^\/+|\/+$/g, "");
+	if (!trimmed || trimmed === "VITE_GITHUB_REPO" || trimmed.startsWith("MY_") || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(trimmed)) return null;
+	return trimmed;
 }
-function setSavedGithubRepo(repo) {
-	const cleaned = repo.trim().replace(/^https?:\/\/github\.com\//i, "").replace(/\.git$/i, "").replace(/^\/+|\/+$/g, "");
+function sanitizeVersion(raw) {
+	if (!raw) return null;
+	const trimmed = raw.trim().replace(/^v/i, "");
+	if (!trimmed || trimmed.toUpperCase() === "VITE_APP_VERSION" || trimmed.startsWith("MY_") || !/^\d+(?:\.\d+)*$/.test(trimmed)) return null;
+	return trimmed;
+}
+function getConfiguredGithubRepo() {
 	try {
-		if (cleaned) localStorage.setItem(GITHUB_REPO_STORAGE_KEY, cleaned);
+		localStorage.removeItem(GITHUB_REPO_STORAGE_KEY);
 	} catch {}
+	return sanitizeRepo("VITE_GITHUB_REPO") || DEFAULT_GITHUB_REPO;
 }
 async function getCurrentInstalledVersionInfo() {
-	const buildVersion = "1.0.0";
+	const buildVersion = sanitizeVersion("VITE_APP_VERSION") || DEFAULT_APP_VERSION;
 	if (Capacitor.isNativePlatform()) try {
 		const info = await GithubOta.getInstalledBundleInfo();
 		return {
-			version: info.activeVersion || buildVersion,
+			version: sanitizeVersion(info.activeVersion) || buildVersion,
 			isNativeAndroid: true,
 			isUsingOtaBundle: Boolean(info.isUsingOtaBundle)
 		};
@@ -28494,6 +29229,7 @@ function parseVersionScore(ver) {
 function isVersionNewer(candidate, current) {
 	const a = parseVersionScore(candidate);
 	const b = parseVersionScore(current);
+	if (a.length === 0) return false;
 	const len = Math.max(a.length, b.length);
 	for (let i = 0; i < len; i++) {
 		const av = a[i] || 0;
@@ -28501,35 +29237,35 @@ function isVersionNewer(candidate, current) {
 		if (av > bv) return true;
 		if (av < bv) return false;
 	}
-	return candidate !== current && candidate.length > 0;
+	return false;
 }
 /**
-* Check GitHub Releases API for the latest APK + OTA web bundle
+* Check latest published app release + OTA web bundle
 */
-async function checkGithubReleaseUpdate(repoOverride) {
-	const repo = (repoOverride || getDefaultGithubRepo()).trim();
+async function checkGithubReleaseUpdate() {
+	const repo = getConfiguredGithubRepo();
 	const envInfo = await getCurrentInstalledVersionInfo();
-	if (!repo || !repo.includes("/")) throw new Error("Dépôt GitHub invalide (format attendu : utilisateur/depot).");
 	const apiUrl = `https://api.github.com/repos/${repo}/releases/latest`;
 	const response = await fetch(apiUrl, {
 		headers: { Accept: "application/vnd.github+json" },
 		cache: "no-store"
 	});
-	if (response.status === 404) throw new Error(`Aucune Release publiée trouvée sur github.com/${repo}.`);
-	if (!response.ok) throw new Error(`Erreur GitHub (${response.status}) lors de la vérification.`);
+	if (response.status === 404) throw new Error("Aucune mise à jour publiée disponible pour le moment.");
+	if (!response.ok) throw new Error("Impossible de contacter le serveur de mise à jour pour le moment.");
 	const release = await response.json();
 	const assets = release.assets || [];
 	const bundleAsset = assets.find((a) => a.name === "web-update-bundle.zip");
 	const apkAsset = assets.find((a) => a.name.endsWith(".apk"));
 	const manifestAsset = assets.find((a) => a.name === "update-manifest.json");
-	let latestVersion = (release.tag_name || release.name || envInfo.version).toString();
+	const nameVersionMatch = typeof release.name === "string" ? release.name.match(/v?(\d+\.\d+\.\d+)/i) : null;
+	let latestVersion = sanitizeVersion(release.tag_name) || (nameVersionMatch ? nameVersionMatch[1] : null) || envInfo.version;
 	let releaseNotes = release.body || "";
 	let publishedAt = release.published_at || (/* @__PURE__ */ new Date()).toISOString();
 	if (manifestAsset?.browser_download_url) try {
 		const mRes = await fetch(manifestAsset.browser_download_url, { cache: "no-store" });
 		if (mRes.ok) {
 			const manifest = await mRes.json();
-			if (manifest.version) latestVersion = String(manifest.version);
+			if (manifest.version) latestVersion = sanitizeVersion(String(manifest.version)) || latestVersion;
 			if (manifest.releaseNotes) releaseNotes = String(manifest.releaseNotes);
 			if (manifest.publishedAt) publishedAt = String(manifest.publishedAt);
 		}
@@ -28540,10 +29276,10 @@ async function checkGithubReleaseUpdate(repoOverride) {
 		latestVersion,
 		publishedAt,
 		releaseNotes,
-		releaseHtmlUrl: release.html_url || `https://github.com/${repo}/releases`,
+		releaseHtmlUrl: "",
 		bundleUrl: bundleAsset?.browser_download_url || null,
 		apkUrl: apkAsset?.browser_download_url || null,
-		repo
+		repo: ""
 	};
 }
 /**
@@ -28551,7 +29287,7 @@ async function checkGithubReleaseUpdate(repoOverride) {
 */
 async function applyGithubOtaUpdate(info) {
 	if (Capacitor.isNativePlatform()) {
-		if (!info.bundleUrl) throw new Error("Aucun paquet de mise à jour OTA trouvé dans cette Release GitHub.");
+		if (!info.bundleUrl) throw new Error("Aucun paquet de mise à jour disponible dans cette version.");
 		return `Mise à jour ${(await GithubOta.installWebBundle({
 			url: info.bundleUrl,
 			version: info.latestVersion
@@ -28564,12 +29300,9 @@ async function applyGithubOtaUpdate(info) {
 	window.location.reload();
 	return "Rechargement de la dernière version web...";
 }
-async function resetToBuiltInApkBundle() {
-	if (Capacitor.isNativePlatform()) await GithubOta.resetToBuiltInBundle();
-}
 //#endregion
 //#region src/components/SettingsSheet.tsx
-var SettingsSheet = ({ settings, onUpdateSettings, isOpen, onClose, googleUser, hasDriveToken, onGoogleAuthUpdated, initialAvailableUpdate = null }) => {
+var SettingsSheet = ({ settings, onUpdateSettings, currentInstrumentId = "guitar-standard", onSelectInstrumentId, isOpen, onClose, googleUser, hasDriveToken, onGoogleAuthUpdated, initialAvailableUpdate = null, offlineSync }) => {
 	const [dbStats, setDbStats] = (0, import_react.useState)(() => tunerDatabase.getStats());
 	const [optimizeMessage, setOptimizeMessage] = (0, import_react.useState)(null);
 	const fileInputRef = (0, import_react.useRef)(null);
@@ -28578,12 +29311,8 @@ var SettingsSheet = ({ settings, onUpdateSettings, isOpen, onClose, googleUser, 
 	const [driveStatusMsg, setDriveStatusMsg] = (0, import_react.useState)(null);
 	const [driveBackupMeta, setDriveBackupMeta] = (0, import_react.useState)(null);
 	const [pendingConfirm, setPendingConfirm] = (0, import_react.useState)(null);
-	const [githubRepo, setGithubRepo] = (0, import_react.useState)(() => getDefaultGithubRepo());
 	const [installedVersion, setInstalledVersion] = (0, import_react.useState)("1.0.0");
-	const [isNativeAndroid, setIsNativeAndroid] = (0, import_react.useState)(false);
-	const [isUsingOtaBundle, setIsUsingOtaBundle] = (0, import_react.useState)(false);
-	const [updateChecking, setUpdateChecking] = (0, import_react.useState)(false);
-	const [updateApplying, setUpdateApplying] = (0, import_react.useState)(false);
+	const [updateBusy, setUpdateBusy] = (0, import_react.useState)(false);
 	const [updateInfo, setUpdateInfo] = (0, import_react.useState)(initialAvailableUpdate);
 	const [updateMessage, setUpdateMessage] = (0, import_react.useState)(null);
 	const [updateError, setUpdateError] = (0, import_react.useState)(null);
@@ -28595,8 +29324,6 @@ var SettingsSheet = ({ settings, onUpdateSettings, isOpen, onClose, googleUser, 
 		setDbStats(tunerDatabase.getStats());
 		getCurrentInstalledVersionInfo().then((info) => {
 			setInstalledVersion(info.version);
-			setIsNativeAndroid(info.isNativeAndroid);
-			setIsUsingOtaBundle(info.isUsingOtaBundle);
 		});
 		if (googleUser && (hasDriveToken || getCachedDriveToken())) getDriveBackupMetadata().then((meta) => setDriveBackupMeta(meta)).catch(() => {});
 	}, [
@@ -28657,20 +29384,23 @@ var SettingsSheet = ({ settings, onUpdateSettings, isOpen, onClose, googleUser, 
 			setDriveLoading(false);
 		}
 	};
-	const requestDriveUpload = () => {
-		const label = driveBackupMeta ? `Une sauvegarde existe déjà sur votre Google Drive (${new Date(driveBackupMeta.modifiedTime || "").toLocaleString("fr-FR")}). Voulez-vous la remplacer par vos données actuelles (${dbStats.songCount} morceaux, ${dbStats.customInstrumentCount} accordages, ${dbStats.sessionCount} sessions) ?` : `Voulez-vous enregistrer vos données actuelles (${dbStats.songCount} morceaux, ${dbStats.customInstrumentCount} accordages, ${dbStats.sessionCount} sessions et réglages) dans l'espace privé Google Drive de votre compte ?`;
+	const localRecordingsCount = sessionRecorderDB.getSessionsList().length;
+	const isOnline = offlineSync?.isOnline ?? true;
+	const requestDriveSync = () => {
+		const netLabel = offlineSync?.networkLabel || "Connexion active";
+		const label = driveBackupMeta ? `${netLabel}. Cette synchronisation va fusionner vos données locales et Google Drive (${dbStats.songCount} tabs/paroles, ${localRecordingsCount} enregistrement(s) studio, ${dbStats.customInstrumentCount} accordages, ${dbStats.sessionCount} sessions et réglages) puis tout stocker localement pour un accès hors-ligne.` : `${netLabel}. Vos données locales (${dbStats.songCount} tabs/paroles, ${localRecordingsCount} enregistrement(s) studio, ${dbStats.customInstrumentCount} accordages, ${dbStats.sessionCount} sessions et réglages) vont être enregistrées dans votre espace privé Google Drive (sans Firebase).`;
 		setPendingConfirm({
-			action: "upload",
-			title: "Sauvegarder sur Google Drive",
+			action: "sync",
+			title: "Synchroniser avec Google Drive",
 			message: label,
-			confirmLabel: "Confirmer la sauvegarde"
+			confirmLabel: "Confirmer la synchronisation"
 		});
 	};
 	const requestDriveRestore = () => {
 		setPendingConfirm({
 			action: "restore",
 			title: "Restaurer depuis Google Drive",
-			message: "Cette action va remplacer les morceaux, accordages personnalisés, sessions et réglages locaux de cet appareil par ceux enregistrés dans votre compte Google Drive.",
+			message: "Cette action va remplacer les morceaux, paroles, enregistrements studio, accordages personnalisés, sessions et réglages locaux de cet appareil par ceux de votre compte Google Drive, puis les enregistrer hors-ligne.",
 			confirmLabel: "Confirmer la restauration"
 		});
 	};
@@ -28680,7 +29410,7 @@ var SettingsSheet = ({ settings, onUpdateSettings, isOpen, onClose, googleUser, 
 			action: "delete",
 			fileId: driveBackupMeta.id,
 			title: "Supprimer la sauvegarde Google Drive ?",
-			message: "Le fichier de sauvegarde stocké dans votre compte Google Drive sera définitivement supprimé. Vos données locales sur cet appareil resteront intactes.",
+			message: "Tous les fichiers de sauvegarde (données et enregistrements) stockés dans votre espace privé Google Drive seront définitivement supprimés. Vos données locales sur cet appareil resteront intactes.",
 			confirmLabel: "Supprimer définitivement"
 		});
 	};
@@ -28692,24 +29422,30 @@ var SettingsSheet = ({ settings, onUpdateSettings, isOpen, onClose, googleUser, 
 		setDriveError(null);
 		setDriveStatusMsg(null);
 		try {
-			if (action.action === "upload") {
-				const meta = await uploadUserBackupToDrive(tunerDatabase.exportSyncPayload(settings));
-				setDriveBackupMeta(meta);
+			if (action.action === "sync") {
+				const res = await performFullBidirectionalDriveSync(settings, currentInstrumentId);
+				if (res.mergedPayload.settings) onUpdateSettings(res.mergedPayload.settings);
+				if (res.mergedPayload.currentInstrumentId && onSelectInstrumentId) onSelectInstrumentId(res.mergedPayload.currentInstrumentId);
+				setDriveBackupMeta(res.metadata);
+				setDbStats(tunerDatabase.getStats());
 				onGoogleAuthUpdated?.(googleUser, true);
-				setDriveStatusMsg("Données sauvegardées et chiffrées dans votre espace Google Drive !");
+				setDriveStatusMsg(`Synchronisé & mis en cache hors-ligne : ${res.songsCount} tab(s), ${res.recordingsCount} enregistrement(s) (${res.uploadedTakesCount} envoyé(s), ${res.downloadedTakesCount} téléchargé(s)), ${res.instrumentsCount} accordage(s).`);
 			} else if (action.action === "restore") {
 				const downloaded = await downloadUserBackupFromDrive();
 				if (!downloaded) setDriveError("Aucune sauvegarde trouvée dans votre Google Drive.");
 				else {
 					const stats = await tunerDatabase.importCloudSyncPayload(downloaded.payload);
+					const restoredAudio = await restoreAudioTakesFromDrive((downloaded.payload.recordings || []).map((r) => r.id));
 					if (downloaded.payload.settings) onUpdateSettings(downloaded.payload.settings);
+					if (downloaded.payload.currentInstrumentId && onSelectInstrumentId) onSelectInstrumentId(downloaded.payload.currentInstrumentId);
+					offlineSyncManager.markSynced(downloaded.metadata.modifiedTime || (/* @__PURE__ */ new Date()).toISOString());
 					setDriveBackupMeta(downloaded.metadata);
 					setDbStats(tunerDatabase.getStats());
 					onGoogleAuthUpdated?.(googleUser, true);
-					setDriveStatusMsg(`Restauré depuis Google Drive : ${stats.songsCount} morceaux, ${stats.instrumentsCount} accordages, ${stats.sessionsCount} sessions.`);
+					setDriveStatusMsg(`Restauré hors-ligne depuis Drive : ${stats.songsCount} tab(s), ${stats.recordingsCount} enregistrement(s) (${restoredAudio} audio), ${stats.instrumentsCount} accordage(s).`);
 				}
 			} else if (action.action === "delete") {
-				await deleteUserBackupFromDrive(action.fileId);
+				await deleteAllDriveAppData();
 				setDriveBackupMeta(null);
 				setDriveStatusMsg("Sauvegarde supprimée de votre Google Drive.");
 			}
@@ -28719,45 +29455,24 @@ var SettingsSheet = ({ settings, onUpdateSettings, isOpen, onClose, googleUser, 
 			setDriveLoading(false);
 		}
 	};
-	const handleCheckGithubUpdates = async () => {
-		setSavedGithubRepo(githubRepo);
-		setUpdateChecking(true);
+	const handleSingleUpdateAction = async () => {
+		setUpdateBusy(true);
 		setUpdateError(null);
 		setUpdateMessage(null);
 		try {
-			const info = await checkGithubReleaseUpdate(githubRepo);
+			const info = updateInfo?.hasUpdate ? updateInfo : await checkGithubReleaseUpdate();
 			setUpdateInfo(info);
-			if (info.hasUpdate) setUpdateMessage(`Nouvelle version disponible sur GitHub : ${info.latestVersion}`);
-			else setUpdateMessage(`Votre application (${info.currentVersion}) est déjà à jour.`);
+			if (info.hasUpdate) {
+				const msg = await applyGithubOtaUpdate(info);
+				setUpdateMessage(msg);
+				const refreshed = await getCurrentInstalledVersionInfo();
+				setInstalledVersion(refreshed.version);
+			} else setUpdateMessage(`Votre application (v${info.currentVersion}) est déjà à jour.`);
 		} catch (err) {
-			setUpdateError(err?.message || "Impossible de contacter GitHub.");
+			setUpdateError(err?.message || "Impossible de vérifier la mise à jour.");
 		} finally {
-			setUpdateChecking(false);
+			setUpdateBusy(false);
 		}
-	};
-	const handleInstallGithubOta = async () => {
-		if (!updateInfo) return;
-		setUpdateApplying(true);
-		setUpdateError(null);
-		setUpdateMessage(null);
-		try {
-			const msg = await applyGithubOtaUpdate(updateInfo);
-			setUpdateMessage(msg);
-			const refreshed = await getCurrentInstalledVersionInfo();
-			setInstalledVersion(refreshed.version);
-			setIsUsingOtaBundle(refreshed.isUsingOtaBundle);
-		} catch (err) {
-			setUpdateError(err?.message || "Échec de la mise à jour directe.");
-		} finally {
-			setUpdateApplying(false);
-		}
-	};
-	const handleResetOta = async () => {
-		await resetToBuiltInApkBundle();
-		const refreshed = await getCurrentInstalledVersionInfo();
-		setInstalledVersion(refreshed.version);
-		setIsUsingOtaBundle(refreshed.isUsingOtaBundle);
-		setUpdateMessage("Version intégrée d’origine restaurée.");
 	};
 	const handleOptimizeDb = async () => {
 		const res = await tunerDatabase.optimize();
@@ -28814,7 +29529,7 @@ var SettingsSheet = ({ settings, onUpdateSettings, isOpen, onClose, googleUser, 
 								children: "Paramètres, Compte & Mises à jour"
 							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
 								className: "text-xs text-neutral-400 truncate",
-								children: "Google Drive, mises à jour GitHub & calibrage audio"
+								children: "Google Drive, mises à jour & calibrage audio"
 							})]
 						})]
 					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
@@ -28837,15 +29552,15 @@ var SettingsSheet = ({ settings, onUpdateSettings, isOpen, onClose, googleUser, 
 											className: "min-w-0",
 											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h3", {
 												className: "text-xs font-bold text-white uppercase font-mono tracking-wider truncate",
-												children: "Compte Google & Drive Personnel"
+												children: "Compte Google · Drive & Hors-ligne"
 											}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
 												className: "text-[11px] text-neutral-400 truncate",
-												children: "Stockez vos tabs, accordages et réglages dans votre propre Google Drive"
+												children: "Tabs, paroles, enregistrements et réglages stockés localement & sur votre Drive (sans Firebase)"
 											})]
 										})]
-									}), googleUser && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-										className: "text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-mono shrink-0",
-										children: "Connecté"
+									}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+										className: `text-[10px] px-2 py-0.5 rounded-full border font-mono shrink-0 flex items-center gap-1 ${isOnline ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30" : "bg-amber-500/15 text-amber-300 border-amber-500/30"}`,
+										children: [isOnline ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Wifi, { className: "w-2.5 h-2.5" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(WifiOff, { className: "w-2.5 h-2.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: offlineSync?.networkLabel || (isOnline ? "En ligne" : "Hors-ligne") })]
 									})]
 								}),
 								!googleUser || !hasDriveToken && !getCachedDriveToken() ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
@@ -28859,8 +29574,8 @@ var SettingsSheet = ({ settings, onUpdateSettings, isOpen, onClose, googleUser, 
 										]
 									}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(GoogleSignInButton, {
 										onClick: handleGoogleLogin,
-										disabled: driveLoading,
-										label: driveLoading ? "Connexion en cours..." : googleUser ? "Réautoriser Google Drive" : "Se connecter avec Google"
+										disabled: driveLoading || !isOnline,
+										label: !isOnline ? "Hors-ligne · Vos ajouts restent sauvegardés localement" : driveLoading ? "Connexion en cours..." : googleUser ? "Réautoriser Google Drive" : "Se connecter avec Google"
 									})]
 								}) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 									className: "space-y-2.5",
@@ -28895,35 +29610,31 @@ var SettingsSheet = ({ settings, onUpdateSettings, isOpen, onClose, googleUser, 
 												children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(LogOut, { className: "w-3 h-3" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Quitter" })]
 											})]
 										}),
-										driveBackupMeta && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-											className: "text-[11px] text-neutral-400 font-mono px-1",
-											children: [
-												"Dernière sauvegarde Drive :",
-												" ",
-												/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-													className: "text-sky-300",
-													children: driveBackupMeta.modifiedTime ? new Date(driveBackupMeta.modifiedTime).toLocaleString("fr-FR") : "Disponible"
-												})
-											]
+										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+											className: "flex flex-wrap items-center justify-between gap-2 text-[11px] text-neutral-400 font-mono px-1",
+											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: driveBackupMeta?.modifiedTime ? `Drive : ${new Date(driveBackupMeta.modifiedTime).toLocaleString("fr-FR")}` : offlineSync?.lastSyncedAt ? `Synchro : ${new Date(offlineSync.lastSyncedAt).toLocaleString("fr-FR")}` : "Prêt pour la 1re synchronisation" }), (offlineSync?.pendingCount || 0) > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+												className: "text-amber-300 font-bold",
+												children: [offlineSync?.pendingCount, " modif(s) locale(s)"]
+											})]
 										}),
 										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 											className: "grid grid-cols-2 gap-2",
 											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-												onClick: requestDriveUpload,
-												disabled: driveLoading,
-												className: "p-2.5 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/40 text-sky-200 text-xs font-bold flex items-center justify-center gap-1.5 transition-all min-h-[40px]",
-												children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(CloudUpload, { className: "w-3.5 h-3.5 text-sky-400 shrink-0" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Sauvegarder Drive" })]
+												onClick: requestDriveSync,
+												disabled: driveLoading || !isOnline,
+												className: "p-2.5 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 disabled:opacity-45 border border-sky-500/40 text-sky-200 text-xs font-bold flex items-center justify-center gap-1.5 transition-all min-h-[40px]",
+												children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(RefreshCw, { className: `w-3.5 h-3.5 text-sky-400 shrink-0 ${driveLoading ? "animate-spin" : ""}` }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Synchroniser tout" })]
 											}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 												onClick: requestDriveRestore,
-												disabled: driveLoading || !driveBackupMeta,
+												disabled: driveLoading || !driveBackupMeta || !isOnline,
 												className: "p-2.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-45 border border-emerald-500/40 text-emerald-200 text-xs font-bold flex items-center justify-center gap-1.5 transition-all min-h-[40px]",
 												children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(CloudDownload, { className: "w-3.5 h-3.5 text-emerald-400 shrink-0" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Restaurer Drive" })]
 											})]
 										}),
 										driveBackupMeta && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 											onClick: requestDriveDelete,
-											disabled: driveLoading,
-											className: "w-full py-1.5 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/25 text-rose-300 text-[11px] font-semibold flex items-center justify-center gap-1.5 transition-all",
+											disabled: driveLoading || !isOnline,
+											className: "w-full py-1.5 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 disabled:opacity-45 border border-rose-500/25 text-rose-300 text-[11px] font-semibold flex items-center justify-center gap-1.5 transition-all",
 											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Trash2, { className: "w-3 h-3" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Supprimer la sauvegarde du Drive" })]
 										})
 									]
@@ -28945,14 +29656,14 @@ var SettingsSheet = ({ settings, onUpdateSettings, isOpen, onClose, googleUser, 
 									className: "flex items-center justify-between gap-2",
 									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 										className: "flex items-center gap-2 min-w-0",
-										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(GitBranch, { className: "w-4 h-4 text-purple-400 shrink-0" }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(RefreshCw, { className: "w-4 h-4 text-purple-400 shrink-0" }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 											className: "min-w-0",
 											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h3", {
 												className: "text-xs font-bold text-white uppercase font-mono tracking-wider truncate",
-												children: "Mises à jour GitHub en direct"
+												children: "Mise à jour de l'application"
 											}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
 												className: "text-[11px] text-neutral-400 truncate",
-												children: "Mise à jour automatique sur mobile/tablette sans réinstaller l'APK"
+												children: "Mise à jour directe sur mobile/tablette sans réinstaller l'APK"
 											})]
 										})]
 									}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
@@ -28960,61 +29671,11 @@ var SettingsSheet = ({ settings, onUpdateSettings, isOpen, onClose, googleUser, 
 										children: ["v", installedVersion]
 									})]
 								}),
-								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-									className: "flex flex-col sm:flex-row gap-2",
-									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
-										type: "text",
-										value: githubRepo,
-										onChange: (e) => setGithubRepo(e.target.value),
-										placeholder: "utilisateur/Accordeur-Virtuose",
-										className: "flex-1 px-3 py-1.5 rounded-xl bg-neutral-900 border border-neutral-800 focus:border-purple-400 text-xs font-mono text-white focus:outline-none"
-									}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-										onClick: handleCheckGithubUpdates,
-										disabled: updateChecking,
-										className: "px-3 py-1.5 rounded-xl bg-purple-500/20 hover:bg-purple-500/30 border border-purple-500/40 text-purple-200 text-xs font-bold flex items-center justify-center gap-1.5 shrink-0 min-h-[36px]",
-										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(RefreshCw, { className: `w-3.5 h-3.5 ${updateChecking ? "animate-spin" : ""}` }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: updateChecking ? "Vérification..." : "Vérifier GitHub" })]
-									})]
-								}),
-								updateInfo && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-									className: "p-2.5 rounded-xl bg-neutral-900 border border-neutral-800 space-y-2",
-									children: [
-										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-											className: "flex items-center justify-between gap-2 text-xs",
-											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
-												className: "text-neutral-300 font-semibold",
-												children: ["Dernière release : ", /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-													className: "font-mono text-sky-300",
-													children: updateInfo.latestVersion
-												})]
-											}), updateInfo.hasUpdate ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-												className: "text-[10px] px-2 py-0.5 rounded-full bg-sky-500/20 text-sky-300 border border-sky-500/40 font-bold",
-												children: "Disponible"
-											}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-												className: "text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-bold",
-												children: "À jour"
-											})]
-										}),
-										updateInfo.hasUpdate && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-											onClick: handleInstallGithubOta,
-											disabled: updateApplying,
-											className: "w-full py-2 rounded-xl bg-sky-500 hover:bg-sky-400 text-neutral-950 text-xs font-black flex items-center justify-center gap-1.5 transition-all shadow-md",
-											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Download, { className: "w-3.5 h-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: updateApplying ? "Installation en direct..." : isNativeAndroid ? "Installer la mise à jour OTA (sans APK)" : "Appliquer la mise à jour" })]
-										}),
-										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-											className: "flex items-center justify-between gap-2 text-[10px] text-neutral-400",
-											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("a", {
-												href: updateInfo.apkUrl || updateInfo.releaseHtmlUrl,
-												target: "_blank",
-												rel: "noreferrer",
-												className: "text-sky-400 hover:text-sky-300 inline-flex items-center gap-1",
-												children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Page Release / APK GitHub" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ExternalLink, { className: "w-3 h-3" })]
-											}), isUsingOtaBundle && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
-												onClick: handleResetOta,
-												className: "text-neutral-400 hover:text-white underline",
-												children: "Revenir à l'APK d'origine"
-											})]
-										})
-									]
+								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+									onClick: handleSingleUpdateAction,
+									disabled: updateBusy || !isOnline,
+									className: `w-full py-2.5 px-4 rounded-xl text-xs font-bold flex items-center justify-center gap-2 transition-all min-h-[42px] disabled:opacity-50 ${updateInfo?.hasUpdate ? "bg-sky-500 hover:bg-sky-400 text-neutral-950 shadow-md" : "bg-purple-500/20 hover:bg-purple-500/30 border border-purple-500/40 text-purple-200"}`,
+									children: [updateInfo?.hasUpdate ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Download, { className: `w-4 h-4 shrink-0 ${updateBusy ? "animate-bounce" : ""}` }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(RefreshCw, { className: `w-4 h-4 shrink-0 ${updateBusy ? "animate-spin" : ""}` }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: updateBusy ? "Mise à jour en cours..." : updateInfo?.hasUpdate ? `Mettre à jour vers v${updateInfo.latestVersion}` : "Mettre à jour" })]
 								}),
 								updateMessage && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 									className: "p-2 rounded-xl bg-emerald-950/60 border border-emerald-500/40 text-emerald-300 text-xs flex items-center gap-2",
@@ -59531,87 +60192,6 @@ var RealtimeChordDetector = class {
 };
 var realtimeChordDetector = new RealtimeChordDetector();
 //#endregion
-//#region src/utils/sessionRecorderStorage.ts
-var DB_NAME = "accordeur_virtuose_sessions_db";
-var STORE_NAME = "audio_takes";
-var METADATA_KEY = "accordeur_virtuose_sessions_meta";
-var SessionRecorderDB = class {
-	constructor() {
-		this.db = null;
-	}
-	async openDB() {
-		if (this.db) return this.db;
-		return new Promise((resolve, reject) => {
-			const request = indexedDB.open(DB_NAME, 1);
-			request.onupgradeneeded = () => {
-				const db = request.result;
-				if (!db.objectStoreNames.contains(STORE_NAME)) db.createObjectStore(STORE_NAME, { keyPath: "id" });
-			};
-			request.onsuccess = () => {
-				this.db = request.result;
-				resolve(this.db);
-			};
-			request.onerror = () => reject(request.error);
-		});
-	}
-	async saveAudioTake(id, blob) {
-		const db = await this.openDB();
-		return new Promise((resolve, reject) => {
-			const req = db.transaction(STORE_NAME, "readwrite").objectStore(STORE_NAME).put({
-				id,
-				blob,
-				createdAt: Date.now()
-			});
-			req.onsuccess = () => resolve();
-			req.onerror = () => reject(req.error);
-		});
-	}
-	async getAudioTake(id) {
-		const db = await this.openDB();
-		return new Promise((resolve, reject) => {
-			const req = db.transaction(STORE_NAME, "readonly").objectStore(STORE_NAME).get(id);
-			req.onsuccess = () => {
-				resolve(req.result ? req.result.blob : null);
-			};
-			req.onerror = () => reject(req.error);
-		});
-	}
-	async deleteAudioTake(id) {
-		const db = await this.openDB();
-		return new Promise((resolve, reject) => {
-			const req = db.transaction(STORE_NAME, "readwrite").objectStore(STORE_NAME).delete(id);
-			req.onsuccess = () => resolve();
-			req.onerror = () => reject(req.error);
-		});
-	}
-	getSessionsList() {
-		try {
-			const raw = localStorage.getItem(METADATA_KEY);
-			return raw ? JSON.parse(raw) : [];
-		} catch {
-			return [];
-		}
-	}
-	saveSessionMetadata(session) {
-		try {
-			const updated = [session, ...this.getSessionsList().filter((s) => s.id !== session.id)].slice(0, 30);
-			localStorage.setItem(METADATA_KEY, JSON.stringify(updated));
-		} catch (e) {
-			console.warn("Failed to save session metadata", e);
-		}
-	}
-	deleteSession(id) {
-		try {
-			const updated = this.getSessionsList().filter((s) => s.id !== id);
-			localStorage.setItem(METADATA_KEY, JSON.stringify(updated));
-			this.deleteAudioTake(id).catch(() => {});
-		} catch (e) {
-			console.warn("Failed to delete session", e);
-		}
-	}
-};
-var sessionRecorderDB = new SessionRecorderDB();
-//#endregion
 //#region src/components/LiveSessionRecorderSheet.tsx
 var LiveSessionRecorderSheet = ({ isOpen, onClose, notation, instrumentName, mediaStream: externalMediaStream, audioContext: externalAudioContext }) => {
 	const [internalStream, setInternalStream] = (0, import_react.useState)(null);
@@ -87374,7 +87954,7 @@ var DEFAULT_SETTINGS = {
 	notation: "international",
 	toleranceCents: 3,
 	displayMode: "needle",
-	sensitivity: .6,
+	sensitivity: .85,
 	autoStringDetect: true,
 	transpositionKey: "C",
 	transpositionSemitones: 0,
@@ -87398,6 +87978,7 @@ function App() {
 	const [googleUser, setGoogleUser] = (0, import_react.useState)(null);
 	const [hasDriveToken, setHasDriveToken] = (0, import_react.useState)(false);
 	const [availableGithubUpdate, setAvailableGithubUpdate] = (0, import_react.useState)(null);
+	const [offlineSync, setOfflineSync] = (0, import_react.useState)(() => offlineSyncManager.getSnapshot());
 	const [selectedCapoFret, setSelectedCapoFret] = (0, import_react.useState)(0);
 	const [settings, setSettings] = (0, import_react.useState)(() => {
 		try {
@@ -87425,9 +88006,23 @@ function App() {
 	const [recordsCount, setRecordsCount] = (0, import_react.useState)(0);
 	const [isListening, setIsListening] = (0, import_react.useState)(false);
 	const [pitchResult, setPitchResult] = (0, import_react.useState)(null);
+	const livePitchRef = (0, import_react.useRef)(null);
 	const [hasMicPermissionError, setHasMicPermissionError] = (0, import_react.useState)(false);
 	const engineRef = (0, import_react.useRef)(null);
 	const animFrameRef = (0, import_react.useRef)(null);
+	const userStoppedRef = (0, import_react.useRef)(false);
+	const lastUiPublishedAtRef = (0, import_react.useRef)(0);
+	const lastPublishedRef = (0, import_react.useRef)(null);
+	const lastSoundAtRef = (0, import_react.useRef)(0);
+	const autoLockRef = (0, import_react.useRef)(null);
+	const autoPendingRef = (0, import_react.useRef)({
+		id: null,
+		count: 0
+	});
+	const [autoStringId, setAutoStringId] = (0, import_react.useState)(null);
+	(0, import_react.useEffect)(() => {
+		return offlineSyncManager.subscribe(setOfflineSync);
+	}, []);
 	const handleUpdateSettings = (newSettings) => {
 		setSettings((prev) => {
 			const updated = {
@@ -87436,6 +88031,7 @@ function App() {
 			};
 			try {
 				localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(updated));
+				offlineSyncManager.markLocalChange();
 			} catch {}
 			return updated;
 		});
@@ -87443,12 +88039,24 @@ function App() {
 	const handleSelectInstrument = (inst) => {
 		setCurrentInstrument(inst);
 		setSelectedStringId(null);
+		autoLockRef.current = null;
+		setAutoStringId(null);
 		setTunedStringIds(/* @__PURE__ */ new Set());
 		sessionStringRecordsRef.current.clear();
 		setRecordsCount(0);
 		try {
 			localStorage.setItem(INSTRUMENT_STORAGE_KEY, inst.id);
+			offlineSyncManager.markLocalChange();
 		} catch {}
+	};
+	const handleSelectInstrumentById = (instId) => {
+		const found = getAllInstruments().find((i) => i.id === instId);
+		if (found) {
+			setCurrentInstrument(found);
+			try {
+				localStorage.setItem(INSTRUMENT_STORAGE_KEY, found.id);
+			} catch {}
+		}
 	};
 	const handleSaveCustomTuning = (preset) => {
 		saveCustomTuning(preset);
@@ -87492,16 +88100,8 @@ function App() {
 		});
 		setIsJournalSheetOpen(true);
 	};
-	const toggleListening = async () => {
-		if (isListening) {
-			if (engineRef.current) engineRef.current.stop();
-			if (animFrameRef.current) {
-				cancelAnimationFrame(animFrameRef.current);
-				animFrameRef.current = null;
-			}
-			setIsListening(false);
-			setPitchResult(null);
-		} else try {
+	const startListening = async () => {
+		try {
 			setHasMicPermissionError(false);
 			if (!engineRef.current) engineRef.current = new AudioPitchEngine();
 			await engineRef.current.start();
@@ -87512,93 +88112,191 @@ function App() {
 			setIsListening(false);
 		}
 	};
+	const toggleListening = async () => {
+		if (isListening) {
+			userStoppedRef.current = true;
+			if (engineRef.current) engineRef.current.stop();
+			if (animFrameRef.current) {
+				cancelAnimationFrame(animFrameRef.current);
+				animFrameRef.current = null;
+			}
+			livePitchRef.current = null;
+			setIsListening(false);
+			setPitchResult(null);
+			setAutoStringId(null);
+		} else {
+			userStoppedRef.current = false;
+			await startListening();
+		}
+	};
+	(0, import_react.useEffect)(() => {
+		startListening();
+	}, []);
+	(0, import_react.useEffect)(() => {
+		const check = () => {
+			if (userStoppedRef.current) return;
+			if (isListening) engineRef.current?.keepAlive().catch(() => void 0);
+			else if (!hasMicPermissionError) startListening().catch(() => void 0);
+		};
+		const interval = window.setInterval(check, 1800);
+		const onVisible = () => {
+			if (document.visibilityState === "visible") check();
+		};
+		document.addEventListener("visibilitychange", onVisible);
+		window.addEventListener("focus", check);
+		window.addEventListener("pointerdown", check);
+		return () => {
+			window.clearInterval(interval);
+			document.removeEventListener("visibilitychange", onVisible);
+			window.removeEventListener("focus", check);
+			window.removeEventListener("pointerdown", check);
+		};
+	}, [isListening, hasMicPermissionError]);
 	const totalTransposition = (settings.transpositionSemitones || 0) + selectedCapoFret;
 	(0, import_react.useEffect)(() => {
 		if (!isListening) return;
 		let active = true;
-		const loop = () => {
+		const transpositionFactor = Math.pow(2, totalTransposition / 12);
+		const publish = (next, now) => {
+			livePitchRef.current = next;
+			const prev = lastPublishedRef.current;
+			const discreteChanged = !prev || prev.note !== next.note || prev.octave !== next.octave || prev.inTune !== next.inTune || prev.isHolding !== next.isHolding;
+			if (!discreteChanged && now - lastUiPublishedAtRef.current < 45) return;
+			if (!discreteChanged && prev && Math.abs(prev.cents - next.cents) < .2 && Math.abs((prev.trendCentsPerSec || 0) - (next.trendCentsPerSec || 0)) < 3) return;
+			lastUiPublishedAtRef.current = now;
+			lastPublishedRef.current = next;
+			setPitchResult(next);
+		};
+		const findNearestString = (freq) => {
+			let best = null;
+			for (const str of currentInstrument.strings) {
+				const targetFreq = getTemperamentFrequency(str.note, str.octave, settings.a4Frequency, settings.temperamentId, settings.temperamentRoot) * transpositionFactor;
+				const cents = 1200 * (Math.log(freq / targetFreq) / Math.LN2);
+				if (!best || Math.abs(cents) < Math.abs(best.cents)) best = {
+					str,
+					targetFreq,
+					cents
+				};
+			}
+			return best;
+		};
+		const loop = (now) => {
 			if (!active || !engineRef.current) return;
+			animFrameRef.current = requestAnimationFrame(loop);
 			const detected = engineRef.current.detectPitch(settings.sensitivity);
-			if (detected && detected.frequency > 0) {
-				const selectedString = selectedStringId ? currentInstrument.strings.find((s) => s.id === selectedStringId) : null;
-				if (selectedString) {
-					const targetFreq = getTemperamentFrequency(selectedString.note, selectedString.octave, settings.a4Frequency, settings.temperamentId, settings.temperamentRoot);
-					let cents = 1200 * (Math.log(detected.frequency / targetFreq) / Math.LN2);
-					cents = Math.max(-50, Math.min(50, cents));
-					const inTune = Math.abs(cents) <= settings.toleranceCents;
-					if (inTune) setTunedStringIds((prev) => {
-						if (prev.has(selectedString.id)) return prev;
-						const next = new Set(prev);
-						next.add(selectedString.id);
-						return next;
-					});
-					sessionStringRecordsRef.current.set(selectedString.id, {
-						stringId: selectedString.id,
-						stringName: selectedString.name,
-						note: selectedString.note,
-						octave: selectedString.octave,
+			if (!detected || detected.frequency <= 0) {
+				if (autoLockRef.current && now - lastSoundAtRef.current > 1600) {
+					autoLockRef.current = null;
+					autoPendingRef.current = {
+						id: null,
+						count: 0
+					};
+					setAutoStringId(null);
+				}
+				return;
+			}
+			lastSoundAtRef.current = now;
+			let tuningString = null;
+			let targetFreq = 0;
+			let cents = 0;
+			if (selectedStringId) {
+				const manual = currentInstrument.strings.find((s) => s.id === selectedStringId) || null;
+				if (manual) {
+					tuningString = manual;
+					targetFreq = getTemperamentFrequency(manual.note, manual.octave, settings.a4Frequency, settings.temperamentId, settings.temperamentRoot) * transpositionFactor;
+					cents = 1200 * (Math.log(detected.frequency / targetFreq) / Math.LN2);
+				}
+			} else if (currentInstrument.strings.length > 0) {
+				const nearest = findNearestString(detected.frequency);
+				if (nearest && Math.abs(nearest.cents) <= 350) {
+					const locked = autoLockRef.current;
+					if (!locked || nearest.str.id === locked) {
+						autoLockRef.current = nearest.str.id;
+						autoPendingRef.current = {
+							id: null,
+							count: 0
+						};
+					} else {
+						const pending = autoPendingRef.current;
+						const count = pending.id === nearest.str.id ? pending.count + 1 : 1;
+						autoPendingRef.current = {
+							id: nearest.str.id,
+							count
+						};
+						if (count >= 3) {
+							autoLockRef.current = nearest.str.id;
+							autoPendingRef.current = {
+								id: null,
+								count: 0
+							};
+						}
+					}
+					const lockedId = autoLockRef.current;
+					const lockedStr = currentInstrument.strings.find((s) => s.id === lockedId) || nearest.str;
+					setAutoStringId((prev) => prev !== lockedStr.id ? lockedStr.id : prev);
+					tuningString = lockedStr;
+					targetFreq = getTemperamentFrequency(lockedStr.note, lockedStr.octave, settings.a4Frequency, settings.temperamentId, settings.temperamentRoot) * transpositionFactor;
+					cents = 1200 * (Math.log(detected.frequency / targetFreq) / Math.LN2);
+				}
+			}
+			if (tuningString) {
+				cents = Math.max(-50, Math.min(50, cents));
+				const inTune = Math.abs(cents) <= settings.toleranceCents;
+				const str = tuningString;
+				if (inTune && !detected.isHolding) setTunedStringIds((prev) => {
+					if (prev.has(str.id)) return prev;
+					const next = new Set(prev);
+					next.add(str.id);
+					return next;
+				});
+				if (!detected.isHolding) {
+					sessionStringRecordsRef.current.set(str.id, {
+						stringId: str.id,
+						stringName: str.name,
+						note: str.note,
+						octave: str.octave,
 						measuredFrequency: detected.frequency,
 						targetFrequency: targetFreq,
 						centsDeviation: cents
 					});
 					const currSize = sessionStringRecordsRef.current.size;
 					setRecordsCount((prev) => prev !== currSize ? currSize : prev);
-					setPitchResult({
-						frequency: detected.frequency,
-						note: selectedString.note,
-						octave: selectedString.octave,
-						cents,
-						targetFrequency: targetFreq,
-						clarity: detected.clarity,
-						volume: detected.volumeRms,
-						inTune,
-						solfege: SOLFEGE_MAP[selectedString.note] || selectedString.note,
-						displayNote: settings.notation === "solfege" ? SOLFEGE_MAP[selectedString.note] || selectedString.note : selectedString.note
-					});
-				} else {
-					const pitch = frequencyToPitch(detected.frequency, settings.a4Frequency, settings.temperamentId, settings.temperamentRoot);
-					if (pitch) {
-						let noteToDisplay = pitch.note;
-						if (totalTransposition !== 0) noteToDisplay = transposeNote(pitch.note, -totalTransposition);
-						const inTune = Math.abs(pitch.cents) <= settings.toleranceCents;
-						if (currentInstrument.strings.length > 0) {
-							const matchedStr = currentInstrument.strings.find((s) => s.note === noteToDisplay && s.octave === pitch.octave);
-							if (matchedStr) {
-								if (inTune) setTunedStringIds((prev) => {
-									if (prev.has(matchedStr.id)) return prev;
-									const next = new Set(prev);
-									next.add(matchedStr.id);
-									return next;
-								});
-								sessionStringRecordsRef.current.set(matchedStr.id, {
-									stringId: matchedStr.id,
-									stringName: matchedStr.name,
-									note: matchedStr.note,
-									octave: matchedStr.octave,
-									measuredFrequency: detected.frequency,
-									targetFrequency: pitch.targetFrequency,
-									centsDeviation: pitch.cents
-								});
-								const currSize = sessionStringRecordsRef.current.size;
-								setRecordsCount((prev) => prev !== currSize ? currSize : prev);
-							}
-						}
-						setPitchResult({
-							frequency: detected.frequency,
-							note: noteToDisplay,
-							octave: pitch.octave,
-							cents: pitch.cents,
-							targetFrequency: pitch.targetFrequency,
-							clarity: detected.clarity,
-							volume: detected.volumeRms,
-							inTune,
-							solfege: SOLFEGE_MAP[noteToDisplay] || noteToDisplay,
-							displayNote: settings.notation === "solfege" ? SOLFEGE_MAP[noteToDisplay] || noteToDisplay : noteToDisplay
-						});
-					}
 				}
+				publish({
+					frequency: detected.frequency,
+					note: str.note,
+					octave: str.octave,
+					cents,
+					targetFrequency: targetFreq,
+					clarity: detected.clarity,
+					volume: detected.volumeRms,
+					inTune,
+					solfege: SOLFEGE_MAP[str.note] || str.note,
+					displayNote: settings.notation === "solfege" ? SOLFEGE_MAP[str.note] || str.note : str.note,
+					isHolding: detected.isHolding,
+					trendCentsPerSec: detected.trendCentsPerSec
+				}, now);
+				return;
 			}
-			animFrameRef.current = requestAnimationFrame(loop);
+			const pitch = frequencyToPitch(detected.frequency, settings.a4Frequency, settings.temperamentId, settings.temperamentRoot);
+			if (!pitch) return;
+			let noteToDisplay = pitch.note;
+			if (totalTransposition !== 0) noteToDisplay = transposeNote(pitch.note, -totalTransposition);
+			const inTune = Math.abs(pitch.cents) <= settings.toleranceCents;
+			publish({
+				frequency: detected.frequency,
+				note: noteToDisplay,
+				octave: pitch.octave,
+				cents: pitch.cents,
+				targetFrequency: pitch.targetFrequency,
+				clarity: detected.clarity,
+				volume: detected.volumeRms,
+				inTune,
+				solfege: SOLFEGE_MAP[noteToDisplay] || noteToDisplay,
+				displayNote: settings.notation === "solfege" ? SOLFEGE_MAP[noteToDisplay] || noteToDisplay : noteToDisplay,
+				isHolding: detected.isHolding,
+				trendCentsPerSec: detected.trendCentsPerSec
+			}, now);
 		};
 		animFrameRef.current = requestAnimationFrame(loop);
 		return () => {
@@ -87633,7 +88331,7 @@ function App() {
 			setGoogleUser(null);
 			setHasDriveToken(false);
 		});
-		checkGithubReleaseUpdate().then((info) => {
+		if (getConfiguredGithubRepo()) checkGithubReleaseUpdate().then((info) => {
 			if (info.hasUpdate) setAvailableGithubUpdate(info);
 		}).catch(() => {});
 		return unsubscribe;
@@ -87641,7 +88339,7 @@ function App() {
 	const handleSimulateSound = () => {
 		const testFreq = 440 * Math.pow(2, -5 / 1200);
 		toneGenerator.playTone(testFreq, 2e3, "acoustic", .5);
-		setPitchResult({
+		const flatRes = {
 			frequency: testFreq,
 			note: "A",
 			octave: 4,
@@ -87651,10 +88349,13 @@ function App() {
 			volume: .08,
 			inTune: false,
 			solfege: "La",
-			displayNote: settings.notation === "solfege" ? "La" : "A"
-		});
+			displayNote: settings.notation === "solfege" ? "La" : "A",
+			trendCentsPerSec: 8
+		};
+		livePitchRef.current = flatRes;
+		setPitchResult(flatRes);
 		setTimeout(() => {
-			setPitchResult({
+			const tuneRes = {
 				frequency: 440.1,
 				note: "A",
 				octave: 4,
@@ -87664,8 +88365,11 @@ function App() {
 				volume: .07,
 				inTune: true,
 				solfege: "La",
-				displayNote: settings.notation === "solfege" ? "La" : "A"
-			});
+				displayNote: settings.notation === "solfege" ? "La" : "A",
+				trendCentsPerSec: 0
+			};
+			livePitchRef.current = tuneRes;
+			setPitchResult(tuneRes);
 		}, 1100);
 	};
 	const handleTabChange = (tab) => {
@@ -87688,9 +88392,11 @@ function App() {
 					isListening,
 					onToggleListening: toggleListening,
 					pitchResult,
+					livePitchRef,
 					settings,
 					currentInstrument,
 					selectedStringId,
+					autoStringId,
 					onSelectString: setSelectedStringId,
 					tunedStringIds,
 					onPlayStringReference: handlePlayStringReference,
@@ -87712,7 +88418,8 @@ function App() {
 					selectedCapoFret,
 					mediaStream: engineRef.current ? engineRef.current.getMediaStream() : null,
 					googleUser,
-					hasUpdateAvailable: Boolean(availableGithubUpdate?.hasUpdate)
+					hasUpdateAvailable: Boolean(availableGithubUpdate?.hasUpdate),
+					offlineSync
 				})
 			}),
 			/* @__PURE__ */ (0, import_jsx_runtime.jsx)(MetronomeSheet, {
@@ -87808,6 +88515,8 @@ function App() {
 			/* @__PURE__ */ (0, import_jsx_runtime.jsx)(SettingsSheet, {
 				settings,
 				onUpdateSettings: handleUpdateSettings,
+				currentInstrumentId: currentInstrument.id,
+				onSelectInstrumentId: handleSelectInstrumentById,
 				isOpen: isSettingsOpen,
 				onClose: () => setIsSettingsOpen(false),
 				googleUser,
@@ -87816,7 +88525,8 @@ function App() {
 					setGoogleUser(user);
 					setHasDriveToken(tokenReady);
 				},
-				initialAvailableUpdate: availableGithubUpdate
+				initialAvailableUpdate: availableGithubUpdate,
+				offlineSync
 			}),
 			/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ScaleLibrarySheet, {
 				isOpen: isScaleLibraryOpen,

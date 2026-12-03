@@ -3,24 +3,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { 
-  InstrumentPreset, 
-  InstrumentString, 
-  NotationSystem, 
-  NoteName, 
-  PitchDetectionResult, 
-  StringTuningRecord, 
-  TransposingInstrument, 
-  TunerSettings 
+import React, { useState, useEffect, useRef } from 'react';
+import {
+  InstrumentPreset,
+  InstrumentString,
+  PitchDetectionResult,
+  StringTuningRecord,
+  TransposingInstrument,
+  TunerSettings
 } from './types/tuner';
 import { DEFAULT_INSTRUMENTS, getAllInstruments, saveCustomTuning } from './utils/instrumentsData';
-import { 
-  frequencyToPitch, 
-  getCentOffsetForNote, 
-  getStandardFrequency, 
-  getTemperamentFrequency, 
-  SOLFEGE_MAP 
+import {
+  frequencyToPitch,
+  getTemperamentFrequency,
+  SOLFEGE_MAP
 } from './utils/temperaments';
 import { TRANSPOSING_INSTRUMENTS, transposeNote } from './utils/transpositionData';
 import { saveTuningSession } from './utils/tuningLogStorage';
@@ -43,7 +39,8 @@ import { ScaleLibrarySheet } from './components/ScaleLibrarySheet';
 import { UltimateChordChartSheet } from './components/UltimateChordChartSheet';
 import { SongTabsSheet } from './components/SongTabsSheet';
 import { initGoogleAuth, GoogleUserProfile } from './utils/googleDriveSync';
-import { checkGithubReleaseUpdate, GithubReleaseUpdateInfo } from './utils/githubUpdater';
+import { checkGithubReleaseUpdate, getConfiguredGithubRepo, GithubReleaseUpdateInfo } from './utils/githubUpdater';
+import { offlineSyncManager, OfflineSyncSnapshot } from './utils/offlineSyncManager';
 
 const SETTINGS_STORAGE_KEY = 'accordeur_virtuose_settings_v3';
 const INSTRUMENT_STORAGE_KEY = 'accordeur_virtuose_current_instrument';
@@ -55,7 +52,7 @@ const DEFAULT_SETTINGS: TunerSettings = {
   notation: 'international',
   toleranceCents: 3,
   displayMode: 'needle',
-  sensitivity: 0.6,
+  sensitivity: 0.85,
   autoStringDetect: true,
   transpositionKey: 'C',
   transpositionSemitones: 0,
@@ -79,15 +76,18 @@ export default function App() {
   const [isUltimateChartOpen, setIsUltimateChartOpen] = useState(false);
   const [isSongTabsOpen, setIsSongTabsOpen] = useState(false);
 
-  // Google Account & GitHub OTA Update state
+  // Google Account, Offline Sync & GitHub OTA Update state
   const [googleUser, setGoogleUser] = useState<GoogleUserProfile | null>(null);
   const [hasDriveToken, setHasDriveToken] = useState<boolean>(false);
   const [availableGithubUpdate, setAvailableGithubUpdate] = useState<GithubReleaseUpdateInfo | null>(null);
+  const [offlineSync, setOfflineSync] = useState<OfflineSyncSnapshot>(() =>
+    offlineSyncManager.getSnapshot()
+  );
 
   // Capo state
   const [selectedCapoFret, setSelectedCapoFret] = useState<number>(0);
 
-  // Settings state (Defaults to International notation: C, D, E, F, G, A, B)
+  // Settings state (Defaults to International notation: C, D, E, F, G, A, B & high mobile sensitivity)
   const [settings, setSettings] = useState<TunerSettings>(() => {
     try {
       const saved = localStorage.getItem(SETTINGS_STORAGE_KEY);
@@ -105,7 +105,7 @@ export default function App() {
     try {
       const savedId = localStorage.getItem(INSTRUMENT_STORAGE_KEY);
       if (savedId) {
-        const found = getAllInstruments().find(i => i.id === savedId);
+        const found = getAllInstruments().find((i) => i.id === savedId);
         if (found) return found;
       }
     } catch {
@@ -122,20 +122,34 @@ export default function App() {
   const sessionStringRecordsRef = useRef<Map<string, StringTuningRecord>>(new Map());
   const [recordsCount, setRecordsCount] = useState<number>(0);
 
-  // Tuner engine & audio state
+  // Tuner engine & 60fps audio state
   const [isListening, setIsListening] = useState(false);
   const [pitchResult, setPitchResult] = useState<PitchDetectionResult | null>(null);
+  const livePitchRef = useRef<PitchDetectionResult | null>(null);
   const [hasMicPermissionError, setHasMicPermissionError] = useState(false);
 
   const engineRef = useRef<AudioPitchEngine | null>(null);
   const animFrameRef = useRef<number | null>(null);
+  const userStoppedRef = useRef(false);
+  const lastUiPublishedAtRef = useRef<number>(0);
+  const lastPublishedRef = useRef<PitchDetectionResult | null>(null);
+  const lastSoundAtRef = useRef(0);
+  const autoLockRef = useRef<string | null>(null);
+  const autoPendingRef = useRef<{ id: string | null; count: number }>({ id: null, count: 0 });
+  const [autoStringId, setAutoStringId] = useState<string | null>(null);
 
-  // Save settings on update
+  // Subscribe to offline/online/Wi-Fi/Mobile sync status
+  useEffect(() => {
+    return offlineSyncManager.subscribe(setOfflineSync);
+  }, []);
+
+  // Save settings locally & mark pending sync
   const handleUpdateSettings = (newSettings: Partial<TunerSettings>) => {
-    setSettings(prev => {
+    setSettings((prev) => {
       const updated = { ...prev, ...newSettings };
       try {
         localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(updated));
+        offlineSyncManager.markLocalChange();
       } catch {
         // Ignore
       }
@@ -146,13 +160,28 @@ export default function App() {
   const handleSelectInstrument = (inst: InstrumentPreset) => {
     setCurrentInstrument(inst);
     setSelectedStringId(null);
+    autoLockRef.current = null;
+    setAutoStringId(null);
     setTunedStringIds(new Set());
     sessionStringRecordsRef.current.clear();
     setRecordsCount(0);
     try {
       localStorage.setItem(INSTRUMENT_STORAGE_KEY, inst.id);
+      offlineSyncManager.markLocalChange();
     } catch {
       // Ignore
+    }
+  };
+
+  const handleSelectInstrumentById = (instId: string) => {
+    const found = getAllInstruments().find((i) => i.id === instId);
+    if (found) {
+      setCurrentInstrument(found);
+      try {
+        localStorage.setItem(INSTRUMENT_STORAGE_KEY, found.id);
+      } catch {
+        // Ignore
+      }
     }
   };
 
@@ -199,7 +228,7 @@ export default function App() {
     if (records.length === 0) return;
 
     const avgDrift = records.reduce((sum, r) => sum + Math.abs(r.centsDeviation), 0) / records.length;
-    const maxDrift = Math.max(...records.map(r => Math.abs(r.centsDeviation)));
+    const maxDrift = Math.max(...records.map((r) => Math.abs(r.centsDeviation)));
 
     let status: 'optimal' | 'slight_drift' | 'detuned' = 'optimal';
     if (avgDrift > 5) status = 'detuned';
@@ -209,7 +238,8 @@ export default function App() {
       instrumentId: currentInstrument.id,
       instrumentName: currentInstrument.name,
       temperamentId: settings.temperamentId,
-      temperamentName: settings.temperamentId === 'equal' ? 'Tempérament Égal (12-TET)' : settings.temperamentId,
+      temperamentName:
+        settings.temperamentId === 'equal' ? 'Tempérament Égal (12-TET)' : settings.temperamentId,
       a4Frequency: settings.a4Frequency,
       strings: records,
       averageCentsDeviation: avgDrift,
@@ -218,13 +248,29 @@ export default function App() {
       notes: `Session d'accordage pour ${currentInstrument.name} (tolérance ±${settings.toleranceCents}¢)`
     });
 
-    // Open journal to review
     setIsJournalSheetOpen(true);
+  };
+
+  // Start microphone engine (auto-called at launch & on gesture recovery)
+  const startListening = async () => {
+    try {
+      setHasMicPermissionError(false);
+      if (!engineRef.current) {
+        engineRef.current = new AudioPitchEngine();
+      }
+      await engineRef.current.start();
+      setIsListening(true);
+    } catch (err) {
+      console.error('Microphone error:', err);
+      setHasMicPermissionError(true);
+      setIsListening(false);
+    }
   };
 
   // Toggle audio detection loop
   const toggleListening = async () => {
     if (isListening) {
+      userStoppedRef.current = true;
       if (engineRef.current) {
         engineRef.current.stop();
       }
@@ -232,156 +278,258 @@ export default function App() {
         cancelAnimationFrame(animFrameRef.current);
         animFrameRef.current = null;
       }
+      livePitchRef.current = null;
       setIsListening(false);
       setPitchResult(null);
+      setAutoStringId(null);
     } else {
-      try {
-        setHasMicPermissionError(false);
-        if (!engineRef.current) {
-          engineRef.current = new AudioPitchEngine();
-        }
-        await engineRef.current.start();
-        setIsListening(true);
-      } catch (err) {
-        console.error('Microphone error:', err);
-        setHasMicPermissionError(true);
-        setIsListening(false);
-      }
+      userStoppedRef.current = false;
+      await startListening();
     }
   };
 
-  // Total transposition offset: instrument offset + capo fret
+  // Always listening: start the microphone as soon as the app opens
+  useEffect(() => {
+    startListening();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Keep the microphone alive continuously on mobile (resume AudioContext / recover stream)
+  useEffect(() => {
+    const check = () => {
+      if (userStoppedRef.current) return;
+      if (isListening) {
+        engineRef.current?.keepAlive().catch(() => undefined);
+      } else if (!hasMicPermissionError) {
+        startListening().catch(() => undefined);
+      }
+    };
+
+    const interval = window.setInterval(check, 1800);
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') check();
+    };
+
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('focus', check);
+    window.addEventListener('pointerdown', check);
+
+    return () => {
+      window.clearInterval(interval);
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('focus', check);
+      window.removeEventListener('pointerdown', check);
+    };
+  }, [isListening, hasMicPermissionError]);
+
   const totalTransposition = (settings.transpositionSemitones || 0) + selectedCapoFret;
 
-  // Continuous pitch analysis loop
+  // Full 60fps zero-lag continuous pitch analysis loop
   useEffect(() => {
     if (!isListening) return;
 
     let active = true;
+    const transpositionFactor = Math.pow(2, totalTransposition / 12);
 
-    const loop = () => {
-      if (!active || !engineRef.current) return;
+    const publish = (next: PitchDetectionResult, now: number) => {
+      // Always push instantaneously to livePitchRef so the SVG needle animates at full 60fps
+      livePitchRef.current = next;
 
-      const detected = engineRef.current.detectPitch(settings.sensitivity);
+      const prev = lastPublishedRef.current;
+      const discreteChanged =
+        !prev ||
+        prev.note !== next.note ||
+        prev.octave !== next.octave ||
+        prev.inTune !== next.inTune ||
+        prev.isHolding !== next.isHolding;
 
-      if (detected && detected.frequency > 0) {
-        // If a specific string is selected, calculate cents deviation relative to that string
-        const selectedString = selectedStringId 
-          ? currentInstrument.strings.find(s => s.id === selectedStringId) 
-          : null;
+      // Throttle React text re-renders to ~22fps unless note/state changed, keeping mobile CPU silky smooth
+      if (!discreteChanged && now - lastUiPublishedAtRef.current < 45) {
+        return;
+      }
+      if (
+        !discreteChanged &&
+        prev &&
+        Math.abs(prev.cents - next.cents) < 0.2 &&
+        Math.abs((prev.trendCentsPerSec || 0) - (next.trendCentsPerSec || 0)) < 3
+      ) {
+        return;
+      }
 
-        if (selectedString) {
-          const targetFreq = getTemperamentFrequency(
-            selectedString.note,
-            selectedString.octave,
+      lastUiPublishedAtRef.current = now;
+      lastPublishedRef.current = next;
+      setPitchResult(next);
+    };
+
+    const findNearestString = (freq: number) => {
+      let best: { str: InstrumentString; targetFreq: number; cents: number } | null = null;
+      for (const str of currentInstrument.strings) {
+        const targetFreq =
+          getTemperamentFrequency(
+            str.note,
+            str.octave,
             settings.a4Frequency,
             settings.temperamentId,
             settings.temperamentRoot
-          );
+          ) * transpositionFactor;
+        const cents = 1200 * (Math.log(freq / targetFreq) / Math.LN2);
+        if (!best || Math.abs(cents) < Math.abs(best.cents)) {
+          best = { str, targetFreq, cents };
+        }
+      }
+      return best;
+    };
 
-          let cents = 1200 * (Math.log(detected.frequency / targetFreq) / Math.LN2);
-          cents = Math.max(-50, Math.min(50, cents));
+    const loop = (now: number) => {
+      if (!active || !engineRef.current) return;
+      animFrameRef.current = requestAnimationFrame(loop);
 
-          const inTune = Math.abs(cents) <= settings.toleranceCents;
+      const detected = engineRef.current.detectPitch(settings.sensitivity);
 
-          if (inTune) {
-            setTunedStringIds(prev => {
-              if (prev.has(selectedString.id)) return prev;
-              const next = new Set(prev);
-              next.add(selectedString.id);
-              return next;
-            });
+      if (!detected || detected.frequency <= 0) {
+        if (autoLockRef.current && now - lastSoundAtRef.current > 1600) {
+          autoLockRef.current = null;
+          autoPendingRef.current = { id: null, count: 0 };
+          setAutoStringId(null);
+        }
+        return;
+      }
+      lastSoundAtRef.current = now;
+
+      let tuningString: InstrumentString | null = null;
+      let targetFreq = 0;
+      let cents = 0;
+
+      if (selectedStringId) {
+        const manual = currentInstrument.strings.find((s) => s.id === selectedStringId) || null;
+        if (manual) {
+          tuningString = manual;
+          targetFreq =
+            getTemperamentFrequency(
+              manual.note,
+              manual.octave,
+              settings.a4Frequency,
+              settings.temperamentId,
+              settings.temperamentRoot
+            ) * transpositionFactor;
+          cents = 1200 * (Math.log(detected.frequency / targetFreq) / Math.LN2);
+        }
+      } else if (currentInstrument.strings.length > 0) {
+        const nearest = findNearestString(detected.frequency);
+        if (nearest && Math.abs(nearest.cents) <= 350) {
+          const locked = autoLockRef.current;
+          if (!locked || nearest.str.id === locked) {
+            autoLockRef.current = nearest.str.id;
+            autoPendingRef.current = { id: null, count: 0 };
+          } else {
+            const pending = autoPendingRef.current;
+            const count = pending.id === nearest.str.id ? pending.count + 1 : 1;
+            autoPendingRef.current = { id: nearest.str.id, count };
+            if (count >= 3) {
+              autoLockRef.current = nearest.str.id;
+              autoPendingRef.current = { id: null, count: 0 };
+            }
           }
+          const lockedId = autoLockRef.current;
+          const lockedStr = currentInstrument.strings.find((s) => s.id === lockedId) || nearest.str;
+          setAutoStringId((prev) => (prev !== lockedStr.id ? lockedStr.id : prev));
+          tuningString = lockedStr;
+          targetFreq =
+            getTemperamentFrequency(
+              lockedStr.note,
+              lockedStr.octave,
+              settings.a4Frequency,
+              settings.temperamentId,
+              settings.temperamentRoot
+            ) * transpositionFactor;
+          cents = 1200 * (Math.log(detected.frequency / targetFreq) / Math.LN2);
+        }
+      }
 
-          // Record in session journal cache
-          sessionStringRecordsRef.current.set(selectedString.id, {
-            stringId: selectedString.id,
-            stringName: selectedString.name,
-            note: selectedString.note,
-            octave: selectedString.octave,
+      if (tuningString) {
+        cents = Math.max(-50, Math.min(50, cents));
+        const inTune = Math.abs(cents) <= settings.toleranceCents;
+        const str = tuningString;
+
+        if (inTune && !detected.isHolding) {
+          setTunedStringIds((prev) => {
+            if (prev.has(str.id)) return prev;
+            const next = new Set(prev);
+            next.add(str.id);
+            return next;
+          });
+        }
+
+        if (!detected.isHolding) {
+          sessionStringRecordsRef.current.set(str.id, {
+            stringId: str.id,
+            stringName: str.name,
+            note: str.note,
+            octave: str.octave,
             measuredFrequency: detected.frequency,
             targetFrequency: targetFreq,
             centsDeviation: cents
           });
           const currSize = sessionStringRecordsRef.current.size;
-          setRecordsCount(prev => (prev !== currSize ? currSize : prev));
+          setRecordsCount((prev) => (prev !== currSize ? currSize : prev));
+        }
 
-          setPitchResult({
+        publish(
+          {
             frequency: detected.frequency,
-            note: selectedString.note,
-            octave: selectedString.octave,
+            note: str.note,
+            octave: str.octave,
             cents,
             targetFrequency: targetFreq,
             clarity: detected.clarity,
             volume: detected.volumeRms,
             inTune,
-            solfege: SOLFEGE_MAP[selectedString.note] || selectedString.note,
-            displayNote: settings.notation === 'solfege' ? (SOLFEGE_MAP[selectedString.note] || selectedString.note) : selectedString.note
-          });
-        } else {
-          // Automatic Chromatic Detection
-          const pitch = frequencyToPitch(
-            detected.frequency,
-            settings.a4Frequency,
-            settings.temperamentId,
-            settings.temperamentRoot
-          );
-
-          if (pitch) {
-            // Apply transposition if active (convert sounding concert note to instrument written note)
-            let noteToDisplay = pitch.note;
-            if (totalTransposition !== 0) {
-              // Sounding note is pitch.note; Written note = pitch.note - totalTransposition
-              noteToDisplay = transposeNote(pitch.note, -totalTransposition);
-            }
-
-            const inTune = Math.abs(pitch.cents) <= settings.toleranceCents;
-
-            // Check if matches one of current instrument strings
-            if (currentInstrument.strings.length > 0) {
-              const matchedStr = currentInstrument.strings.find(
-                s => s.note === noteToDisplay && s.octave === pitch.octave
-              );
-              if (matchedStr) {
-                if (inTune) {
-                  setTunedStringIds(prev => {
-                    if (prev.has(matchedStr.id)) return prev;
-                    const next = new Set(prev);
-                    next.add(matchedStr.id);
-                    return next;
-                  });
-                }
-                sessionStringRecordsRef.current.set(matchedStr.id, {
-                  stringId: matchedStr.id,
-                  stringName: matchedStr.name,
-                  note: matchedStr.note,
-                  octave: matchedStr.octave,
-                  measuredFrequency: detected.frequency,
-                  targetFrequency: pitch.targetFrequency,
-                  centsDeviation: pitch.cents
-                });
-                const currSize = sessionStringRecordsRef.current.size;
-                setRecordsCount(prev => (prev !== currSize ? currSize : prev));
-              }
-            }
-
-            setPitchResult({
-              frequency: detected.frequency,
-              note: noteToDisplay,
-              octave: pitch.octave,
-              cents: pitch.cents,
-              targetFrequency: pitch.targetFrequency,
-              clarity: detected.clarity,
-              volume: detected.volumeRms,
-              inTune,
-              solfege: SOLFEGE_MAP[noteToDisplay] || noteToDisplay,
-              displayNote: settings.notation === 'solfege' ? (SOLFEGE_MAP[noteToDisplay] || noteToDisplay) : noteToDisplay
-            });
-          }
-        }
+            solfege: SOLFEGE_MAP[str.note] || str.note,
+            displayNote:
+              settings.notation === 'solfege' ? SOLFEGE_MAP[str.note] || str.note : str.note,
+            isHolding: detected.isHolding,
+            trendCentsPerSec: detected.trendCentsPerSec
+          },
+          now
+        );
+        return;
       }
 
-      animFrameRef.current = requestAnimationFrame(loop);
+      // Chromatic mode
+      const pitch = frequencyToPitch(
+        detected.frequency,
+        settings.a4Frequency,
+        settings.temperamentId,
+        settings.temperamentRoot
+      );
+      if (!pitch) return;
+
+      let noteToDisplay = pitch.note;
+      if (totalTransposition !== 0) {
+        noteToDisplay = transposeNote(pitch.note, -totalTransposition);
+      }
+      const inTune = Math.abs(pitch.cents) <= settings.toleranceCents;
+
+      publish(
+        {
+          frequency: detected.frequency,
+          note: noteToDisplay,
+          octave: pitch.octave,
+          cents: pitch.cents,
+          targetFrequency: pitch.targetFrequency,
+          clarity: detected.clarity,
+          volume: detected.volumeRms,
+          inTune,
+          solfege: SOLFEGE_MAP[noteToDisplay] || noteToDisplay,
+          displayNote:
+            settings.notation === 'solfege'
+              ? SOLFEGE_MAP[noteToDisplay] || noteToDisplay
+              : noteToDisplay,
+          isHolding: detected.isHolding,
+          trendCentsPerSec: detected.trendCentsPerSec
+        },
+        now
+      );
     };
 
     animFrameRef.current = requestAnimationFrame(loop);
@@ -393,11 +541,11 @@ export default function App() {
       }
     };
   }, [
-    isListening, 
-    settings.sensitivity, 
-    settings.a4Frequency, 
-    settings.temperamentId, 
-    settings.temperamentRoot, 
+    isListening,
+    settings.sensitivity,
+    settings.a4Frequency,
+    settings.temperamentId,
+    settings.temperamentRoot,
     settings.toleranceCents,
     settings.notation,
     settings.transpositionSemitones,
@@ -430,27 +578,29 @@ export default function App() {
       }
     );
 
-    checkGithubReleaseUpdate()
-      .then((info) => {
-        if (info.hasUpdate) {
-          setAvailableGithubUpdate(info);
-        }
-      })
-      .catch(() => {
-        // Offline or no GitHub release yet; fail silently
-      });
+    if (getConfiguredGithubRepo()) {
+      checkGithubReleaseUpdate()
+        .then((info) => {
+          if (info.hasUpdate) {
+            setAvailableGithubUpdate(info);
+          }
+        })
+        .catch(() => {
+          // Offline or no GitHub release yet
+        });
+    }
 
     return unsubscribe;
   }, []);
 
-  // Simulator helper: simulates a plucked string sound and tuner response
+  // Simulator helper
   const handleSimulateSound = () => {
     const baseFreq = 440;
     const testFreq = baseFreq * Math.pow(2, -5 / 1200);
 
     toneGenerator.playTone(testFreq, 2000, 'acoustic', 0.5);
 
-    setPitchResult({
+    const flatRes: PitchDetectionResult = {
       frequency: testFreq,
       note: 'A',
       octave: 4,
@@ -460,11 +610,14 @@ export default function App() {
       volume: 0.08,
       inTune: false,
       solfege: 'La',
-      displayNote: settings.notation === 'solfege' ? 'La' : 'A'
-    });
+      displayNote: settings.notation === 'solfege' ? 'La' : 'A',
+      trendCentsPerSec: 8
+    };
+    livePitchRef.current = flatRes;
+    setPitchResult(flatRes);
 
     setTimeout(() => {
-      setPitchResult({
+      const tuneRes: PitchDetectionResult = {
         frequency: 440.1,
         note: 'A',
         octave: 4,
@@ -474,12 +627,15 @@ export default function App() {
         volume: 0.07,
         inTune: true,
         solfege: 'La',
-        displayNote: settings.notation === 'solfege' ? 'La' : 'A'
-      });
+        displayNote: settings.notation === 'solfege' ? 'La' : 'A',
+        trendCentsPerSec: 0
+      };
+      livePitchRef.current = tuneRes;
+      setPitchResult(tuneRes);
     }, 1100);
   };
 
-  // Route bottom tab clicks to sheets or main tuner
+  // Route bottom tab clicks
   const handleTabChange = (tab: TabId) => {
     setActiveTab(tab);
     if (tab === 'chords') {
@@ -509,9 +665,11 @@ export default function App() {
           isListening={isListening}
           onToggleListening={toggleListening}
           pitchResult={pitchResult}
+          livePitchRef={livePitchRef}
           settings={settings}
           currentInstrument={currentInstrument}
           selectedStringId={selectedStringId}
+          autoStringId={autoStringId}
           onSelectString={setSelectedStringId}
           tunedStringIds={tunedStringIds}
           onPlayStringReference={handlePlayStringReference}
@@ -534,16 +692,12 @@ export default function App() {
           mediaStream={engineRef.current ? engineRef.current.getMediaStream() : null}
           googleUser={googleUser}
           hasUpdateAvailable={Boolean(availableGithubUpdate?.hasUpdate)}
+          offlineSync={offlineSync}
         />
       </main>
 
-      {/* Métronome Sheet */}
-      <MetronomeSheet
-        isOpen={isMetronomeOpen}
-        onClose={() => setIsMetronomeOpen(false)}
-      />
+      <MetronomeSheet isOpen={isMetronomeOpen} onClose={() => setIsMetronomeOpen(false)} />
 
-      {/* Studio & Détection d'Accords Live Sheet */}
       <LiveSessionRecorderSheet
         isOpen={isLiveSessionRecorderOpen}
         onClose={() => {
@@ -556,7 +710,6 @@ export default function App() {
         audioContext={engineRef.current ? engineRef.current.getAudioContext() : null}
       />
 
-      {/* Dictionnaire d'Accords Multi-Instruments Sheet */}
       <ChordLibrarySheet
         isOpen={isChordLibraryOpen}
         onClose={() => {
@@ -566,15 +719,14 @@ export default function App() {
         notation={settings.notation}
         a4Frequency={settings.a4Frequency}
         initialInstrument={
-          currentInstrument.category === 'bass' 
-            ? 'bass' 
-            : currentInstrument.id.includes('ukulele') 
-            ? 'ukulele' 
+          currentInstrument.category === 'bass'
+            ? 'bass'
+            : currentInstrument.id.includes('ukulele')
+            ? 'ukulele'
             : 'guitar'
         }
       />
 
-      {/* Instruments & Custom Tunings Sheet */}
       <InstrumentSheet
         currentInstrument={currentInstrument}
         onSelectInstrument={handleSelectInstrument}
@@ -590,7 +742,6 @@ export default function App() {
         }}
       />
 
-      {/* Custom Tuning Creator Modal */}
       <CustomTuningModal
         isOpen={isCustomModalOpen}
         onClose={() => setIsCustomModalOpen(false)}
@@ -598,7 +749,6 @@ export default function App() {
         notation={settings.notation}
       />
 
-      {/* Tuning History & Stability Journal Sheet */}
       <TuningLogSheet
         isOpen={isJournalSheetOpen}
         onClose={() => {
@@ -610,7 +760,6 @@ export default function App() {
         canSaveCurrentSession={recordsCount > 0}
       />
 
-      {/* Key Conversion & Transposition Sheet */}
       <KeyConversionSheet
         isOpen={isTranspositionSheetOpen}
         onClose={() => {
@@ -624,7 +773,6 @@ export default function App() {
         onSelectCapoFret={setSelectedCapoFret}
       />
 
-      {/* Temperaments Sheet */}
       <TemperamentsSheet
         currentTemperamentId={settings.temperamentId}
         onSelectTemperament={(id) => handleUpdateSettings({ temperamentId: id })}
@@ -639,7 +787,6 @@ export default function App() {
         }}
       />
 
-      {/* Tone Generator / Diapason Reference Sheet */}
       <ToneGeneratorSheet
         notation={settings.notation}
         a4Frequency={settings.a4Frequency}
@@ -651,10 +798,11 @@ export default function App() {
         }}
       />
 
-      {/* Settings Precision Drawer */}
       <SettingsSheet
         settings={settings}
         onUpdateSettings={handleUpdateSettings}
+        currentInstrumentId={currentInstrument.id}
+        onSelectInstrumentId={handleSelectInstrumentById}
         isOpen={isSettingsOpen}
         onClose={() => setIsSettingsOpen(false)}
         googleUser={googleUser}
@@ -664,9 +812,9 @@ export default function App() {
           setHasDriveToken(tokenReady);
         }}
         initialAvailableUpdate={availableGithubUpdate}
+        offlineSync={offlineSync}
       />
 
-      {/* Bibliothèque de Gammes Sheet */}
       <ScaleLibrarySheet
         isOpen={isScaleLibraryOpen}
         onClose={() => {
@@ -678,7 +826,6 @@ export default function App() {
         a4Frequency={settings.a4Frequency}
       />
 
-      {/* The Ultimate Guitar Chord Chart (132 Accords & Accords par Gamme) */}
       <UltimateChordChartSheet
         isOpen={isUltimateChartOpen}
         onClose={() => {
@@ -689,7 +836,6 @@ export default function App() {
         notation={settings.notation}
       />
 
-      {/* Song Tabs & Paroles avec Import & Défilement Auto Sheet */}
       <SongTabsSheet
         isOpen={isSongTabsOpen}
         onClose={() => {
@@ -699,7 +845,6 @@ export default function App() {
         a4Frequency={settings.a4Frequency}
       />
 
-      {/* Mobile Ergonomic Bottom Tab Bar */}
       <BottomTabBar
         activeTab={activeTab}
         onTabChange={handleTabChange}

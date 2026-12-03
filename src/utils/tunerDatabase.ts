@@ -12,6 +12,8 @@
 
 import { TuningSessionRecord, InstrumentPreset, TunerSettings } from '../types/tuner';
 import { SongData, PRELOADED_SONGS } from './songTabsParser';
+import { sessionRecorderDB, MusicSessionRecord } from './sessionRecorderStorage';
+import { offlineSyncManager } from './offlineSyncManager';
 
 export interface CloudSyncPayload {
   schemaVersion: number;
@@ -20,6 +22,9 @@ export interface CloudSyncPayload {
   customInstruments: InstrumentPreset[];
   songs: SongData[];
   deletedSongIds: string[];
+  recordings?: MusicSessionRecord[];
+  deletedRecordingIds?: string[];
+  currentInstrumentId?: string;
   settings?: TunerSettings;
 }
 
@@ -266,15 +271,20 @@ class TunerDatabase {
     return this.sessionsCache;
   }
 
-  public async saveSession(session: Omit<TuningSessionRecord, 'id' | 'timestamp'>): Promise<TuningSessionRecord> {
+  public async saveSession(
+    session: Omit<TuningSessionRecord, 'id' | 'timestamp'> & Partial<Pick<TuningSessionRecord, 'id' | 'timestamp'>>
+  ): Promise<TuningSessionRecord> {
     const newRecord: TuningSessionRecord = {
       ...session,
-      id: `session_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
-      timestamp: Date.now()
+      id: session.id || `session_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+      timestamp: session.timestamp ?? Date.now()
     };
 
     this.sessionsCache = [newRecord, ...this.sessionsCache];
     this.persistCacheToLocalStorage();
+    if (!String(session.id || '').startsWith('seed-')) {
+      offlineSyncManager.markLocalChange();
+    }
     this.notifyListeners();
 
     if (this.db) {
@@ -292,6 +302,7 @@ class TunerDatabase {
   public async deleteSession(id: string): Promise<void> {
     this.sessionsCache = this.sessionsCache.filter(s => s.id !== id);
     this.persistCacheToLocalStorage();
+    offlineSyncManager.markLocalChange();
     this.notifyListeners();
 
     if (this.db) {
@@ -305,6 +316,7 @@ class TunerDatabase {
   public async clearSessions(): Promise<void> {
     this.sessionsCache = [];
     this.persistCacheToLocalStorage();
+    offlineSyncManager.markLocalChange();
     this.notifyListeners();
 
     if (this.db) {
@@ -332,6 +344,7 @@ class TunerDatabase {
 
     this.instrumentsCache = list;
     this.persistCacheToLocalStorage();
+    offlineSyncManager.markLocalChange();
     this.notifyListeners();
 
     if (this.db) {
@@ -345,6 +358,7 @@ class TunerDatabase {
   public async deleteCustomInstrument(id: string): Promise<void> {
     this.instrumentsCache = this.instrumentsCache.filter(item => item.id !== id);
     this.persistCacheToLocalStorage();
+    offlineSyncManager.markLocalChange();
     this.notifyListeners();
 
     if (this.db) {
@@ -404,6 +418,7 @@ class TunerDatabase {
       } catch {}
     }
     this.persistCacheToLocalStorage();
+    offlineSyncManager.markLocalChange();
     this.notifyListeners();
 
     if (this.db) {
@@ -432,6 +447,7 @@ class TunerDatabase {
       this.songsCache = PRELOADED_SONGS.filter(ps => !this.deletedSongIds.has(ps.id));
     }
     this.persistCacheToLocalStorage();
+    offlineSyncManager.markLocalChange();
     this.notifyListeners();
 
     if (this.db) {
@@ -596,9 +612,9 @@ class TunerDatabase {
   }
 
   /**
-   * Export full user payload for Google Drive cloud sync
+   * Export full user payload for Google Drive cloud sync (tabs, lyrics, tunings, logs, recordings, settings)
    */
-  public exportSyncPayload(settings?: TunerSettings): CloudSyncPayload {
+  public exportSyncPayload(settings?: TunerSettings, currentInstrumentId?: string): CloudSyncPayload {
     return {
       schemaVersion: DB_VERSION,
       updatedAt: new Date().toISOString(),
@@ -606,17 +622,149 @@ class TunerDatabase {
       customInstruments: [...this.instrumentsCache],
       songs: [...this.songsCache],
       deletedSongIds: Array.from(this.deletedSongIds),
+      recordings: sessionRecorderDB.getSessionsList(),
+      deletedRecordingIds: sessionRecorderDB.getDeletedRecordingIds(),
+      currentInstrumentId,
       settings
     };
   }
 
   /**
-   * Restore user payload from Google Drive cloud backup
+   * Smart bidirectional merge between local offline storage and Google Drive backup.
+   * Preserves additions & newer edits from both sides and stores everything locally for offline use.
+   */
+  public async mergeCloudSyncPayload(
+    remotePayload: CloudSyncPayload | null,
+    localSettings?: TunerSettings,
+    localInstrumentId?: string
+  ): Promise<{
+    mergedPayload: CloudSyncPayload;
+    songsCount: number;
+    instrumentsCount: number;
+    sessionsCount: number;
+    recordingsCount: number;
+  }> {
+    if (!remotePayload) {
+      const payload = this.exportSyncPayload(localSettings, localInstrumentId);
+      return {
+        mergedPayload: payload,
+        songsCount: payload.songs.length,
+        instrumentsCount: payload.customInstruments.length,
+        sessionsCount: payload.sessions.length,
+        recordingsCount: (payload.recordings || []).length
+      };
+    }
+
+    // 1. Merge deleted IDs
+    const mergedDeletedSongs = new Set<string>([
+      ...Array.from(this.deletedSongIds),
+      ...(remotePayload.deletedSongIds || [])
+    ]);
+
+    const localRecDeleted = sessionRecorderDB.getDeletedRecordingIds();
+    const mergedDeletedRecordings = new Set<string>([
+      ...localRecDeleted,
+      ...(remotePayload.deletedRecordingIds || [])
+    ]);
+
+    // 2. Merge Songs (Tabs & Lyrics) keeping newer updatedAt
+    const songsMap = new Map<string, SongData>();
+    for (const s of remotePayload.songs || []) {
+      if (!mergedDeletedSongs.has(s.id)) songsMap.set(s.id, s);
+    }
+    for (const s of this.songsCache) {
+      if (mergedDeletedSongs.has(s.id)) continue;
+      const existing = songsMap.get(s.id);
+      if (!existing || (s.updatedAt || 0) >= (existing.updatedAt || 0)) {
+        songsMap.set(s.id, s);
+      }
+    }
+    const mergedSongs = Array.from(songsMap.values());
+
+    // 3. Merge Custom Instruments
+    const instMap = new Map<string, InstrumentPreset>();
+    for (const inst of remotePayload.customInstruments || []) instMap.set(inst.id, inst);
+    for (const inst of this.instrumentsCache) instMap.set(inst.id, inst);
+    const mergedInstruments = Array.from(instMap.values());
+
+    // 4. Merge Tuning Sessions
+    const sessMap = new Map<string, TuningSessionRecord>();
+    for (const sess of remotePayload.sessions || []) sessMap.set(sess.id, sess);
+    for (const sess of this.sessionsCache) sessMap.set(sess.id, sess);
+    const mergedSessions = Array.from(sessMap.values()).sort((a, b) => b.timestamp - a.timestamp);
+
+    // 5. Merge Studio Recordings metadata
+    const recMap = new Map<string, MusicSessionRecord>();
+    for (const rec of remotePayload.recordings || []) {
+      if (!mergedDeletedRecordings.has(rec.id)) recMap.set(rec.id, rec);
+    }
+    for (const rec of sessionRecorderDB.getSessionsList()) {
+      if (!mergedDeletedRecordings.has(rec.id)) recMap.set(rec.id, rec);
+    }
+    const mergedRecordings = Array.from(recMap.values()).sort(
+      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+    );
+
+    // 6. Save everything locally in IndexedDB & localStorage for 100% offline availability
+    this.sessionsCache = mergedSessions;
+    this.instrumentsCache = mergedInstruments;
+    this.songsCache = mergedSongs;
+    this.deletedSongIds = mergedDeletedSongs;
+
+    this.persistCacheToLocalStorage();
+    localStorage.setItem('accordeur_last_backup_date', new Date().toLocaleDateString('fr-FR'));
+    offlineSyncManager.runWithoutDirtyTracking(() => {
+      sessionRecorderDB.replaceAllMetadata(mergedRecordings, Array.from(mergedDeletedRecordings));
+    });
+
+    if (this.db) {
+      try {
+        const tx = this.db.transaction([STORE_SESSIONS, STORE_INSTRUMENTS, STORE_SONGS], 'readwrite');
+        tx.objectStore(STORE_SESSIONS).clear();
+        mergedSessions.forEach(s => tx.objectStore(STORE_SESSIONS).put(s));
+
+        tx.objectStore(STORE_INSTRUMENTS).clear();
+        mergedInstruments.forEach(i => tx.objectStore(STORE_INSTRUMENTS).put(i));
+
+        tx.objectStore(STORE_SONGS).clear();
+        mergedSongs.forEach(s => tx.objectStore(STORE_SONGS).put(s));
+      } catch (e) {
+        console.warn('IndexedDB merge persist fallback:', e);
+      }
+    }
+
+    this.notifyListeners();
+
+    const mergedPayload: CloudSyncPayload = {
+      schemaVersion: DB_VERSION,
+      updatedAt: new Date().toISOString(),
+      sessions: mergedSessions,
+      customInstruments: mergedInstruments,
+      songs: mergedSongs,
+      deletedSongIds: Array.from(mergedDeletedSongs),
+      recordings: mergedRecordings,
+      deletedRecordingIds: Array.from(mergedDeletedRecordings),
+      currentInstrumentId: localInstrumentId || remotePayload.currentInstrumentId,
+      settings: localSettings || remotePayload.settings
+    };
+
+    return {
+      mergedPayload,
+      songsCount: mergedSongs.length,
+      instrumentsCount: mergedInstruments.length,
+      sessionsCount: mergedSessions.length,
+      recordingsCount: mergedRecordings.length
+    };
+  }
+
+  /**
+   * Restore user payload from Google Drive cloud backup (overwrites local cache cleanly)
    */
   public async importCloudSyncPayload(payload: CloudSyncPayload): Promise<{
     songsCount: number;
     instrumentsCount: number;
     sessionsCount: number;
+    recordingsCount: number;
   }> {
     if (!payload || !Array.isArray(payload.songs) || !Array.isArray(payload.sessions)) {
       throw new Error('Données Google Drive invalides.');
@@ -629,6 +777,15 @@ class TunerDatabase {
 
     this.persistCacheToLocalStorage();
     localStorage.setItem('accordeur_last_backup_date', new Date().toLocaleDateString('fr-FR'));
+
+    if (payload.recordings) {
+      offlineSyncManager.runWithoutDirtyTracking(() => {
+        sessionRecorderDB.replaceAllMetadata(
+          payload.recordings || [],
+          payload.deletedRecordingIds || []
+        );
+      });
+    }
 
     if (this.db) {
       try {
@@ -650,7 +807,8 @@ class TunerDatabase {
     return {
       songsCount: this.songsCache.length,
       instrumentsCount: this.instrumentsCache.length,
-      sessionsCount: this.sessionsCache.length
+      sessionsCount: this.sessionsCache.length,
+      recordingsCount: (payload.recordings || []).length
     };
   }
 

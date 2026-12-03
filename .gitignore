@@ -17,3 +17,9 @@ android/capacitor-cordova-android-plugins/build/
 *.aab
 *.keystore
 *.jks
+
+# Temporary chat attachment screenshots
+public/assets/aistudio/
+android/app/src/main/assets/public/assets/aistudio/
+
+

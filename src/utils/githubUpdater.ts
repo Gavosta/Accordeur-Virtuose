@@ -30,30 +30,50 @@ export interface GithubReleaseUpdateInfo {
   repo: string;
 }
 
-export function getDefaultGithubRepo(): string {
-  const envRepo = (import.meta.env.VITE_GITHUB_REPO as string | undefined)?.trim();
-  try {
-    const saved = localStorage.getItem(GITHUB_REPO_STORAGE_KEY)?.trim();
-    if (saved) return saved;
-  } catch {
-    // Ignore
-  }
-  return envRepo || 'Beauparlant224/Accordeur-Virtuose';
-}
+const DEFAULT_GITHUB_REPO = 'Gavosta/Accordeur-Virtuose';
+const DEFAULT_APP_VERSION = '1.0.0';
 
-export function setSavedGithubRepo(repo: string): void {
-  const cleaned = repo
+function sanitizeRepo(raw: string | undefined | null): string | null {
+  if (!raw) return null;
+  const trimmed = raw
     .trim()
     .replace(/^https?:\/\/github\.com\//i, '')
     .replace(/\.git$/i, '')
+    .replace(/\/releases.*$/i, '')
     .replace(/^\/+|\/+$/g, '');
+  if (
+    !trimmed ||
+    trimmed === 'VITE_GITHUB_REPO' ||
+    trimmed.startsWith('MY_') ||
+    !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(trimmed)
+  ) {
+    return null;
+  }
+  return trimmed;
+}
+
+function sanitizeVersion(raw: string | undefined | null): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim().replace(/^v/i, '');
+  if (
+    !trimmed ||
+    trimmed.toUpperCase() === 'VITE_APP_VERSION' ||
+    trimmed.startsWith('MY_') ||
+    !/^\d+(?:\.\d+)*$/.test(trimmed)
+  ) {
+    return null;
+  }
+  return trimmed;
+}
+
+export function getConfiguredGithubRepo(): string {
   try {
-    if (cleaned) {
-      localStorage.setItem(GITHUB_REPO_STORAGE_KEY, cleaned);
-    }
+    localStorage.removeItem(GITHUB_REPO_STORAGE_KEY);
   } catch {
     // Ignore
   }
+  const envRepo = sanitizeRepo(import.meta.env.VITE_GITHUB_REPO as string | undefined);
+  return envRepo || DEFAULT_GITHUB_REPO;
 }
 
 export async function getCurrentInstalledVersionInfo(): Promise<{
@@ -61,14 +81,15 @@ export async function getCurrentInstalledVersionInfo(): Promise<{
   isNativeAndroid: boolean;
   isUsingOtaBundle: boolean;
 }> {
-  const buildVersion = (import.meta.env.VITE_APP_VERSION as string | undefined)?.trim() || '1.0.0';
+  const buildVersion =
+    sanitizeVersion(import.meta.env.VITE_APP_VERSION as string | undefined) || DEFAULT_APP_VERSION;
   const isNative = Capacitor.isNativePlatform();
 
   if (isNative) {
     try {
       const info = await GithubOta.getInstalledBundleInfo();
       return {
-        version: info.activeVersion || buildVersion,
+        version: sanitizeVersion(info.activeVersion) || buildVersion,
         isNativeAndroid: true,
         isUsingOtaBundle: Boolean(info.isUsingOtaBundle)
       };
@@ -99,6 +120,7 @@ function parseVersionScore(ver: string): number[] {
 function isVersionNewer(candidate: string, current: string): boolean {
   const a = parseVersionScore(candidate);
   const b = parseVersionScore(current);
+  if (a.length === 0) return false;
   const len = Math.max(a.length, b.length);
   for (let i = 0; i < len; i++) {
     const av = a[i] || 0;
@@ -106,19 +128,15 @@ function isVersionNewer(candidate: string, current: string): boolean {
     if (av > bv) return true;
     if (av < bv) return false;
   }
-  return candidate !== current && candidate.length > 0;
+  return false;
 }
 
 /**
- * Check GitHub Releases API for the latest APK + OTA web bundle
+ * Check latest published app release + OTA web bundle
  */
-export async function checkGithubReleaseUpdate(repoOverride?: string): Promise<GithubReleaseUpdateInfo> {
-  const repo = (repoOverride || getDefaultGithubRepo()).trim();
+export async function checkGithubReleaseUpdate(): Promise<GithubReleaseUpdateInfo> {
+  const repo = getConfiguredGithubRepo();
   const envInfo = await getCurrentInstalledVersionInfo();
-
-  if (!repo || !repo.includes('/')) {
-    throw new Error('Dépôt GitHub invalide (format attendu : utilisateur/depot).');
-  }
 
   const apiUrl = `https://api.github.com/repos/${repo}/releases/latest`;
   const response = await fetch(apiUrl, {
@@ -129,11 +147,11 @@ export async function checkGithubReleaseUpdate(repoOverride?: string): Promise<G
   });
 
   if (response.status === 404) {
-    throw new Error(`Aucune Release publiée trouvée sur github.com/${repo}.`);
+    throw new Error('Aucune mise à jour publiée disponible pour le moment.');
   }
 
   if (!response.ok) {
-    throw new Error(`Erreur GitHub (${response.status}) lors de la vérification.`);
+    throw new Error('Impossible de contacter le serveur de mise à jour pour le moment.');
   }
 
   const release = await response.json();
@@ -143,7 +161,11 @@ export async function checkGithubReleaseUpdate(repoOverride?: string): Promise<G
   const apkAsset = assets.find(a => a.name.endsWith('.apk'));
   const manifestAsset = assets.find(a => a.name === 'update-manifest.json');
 
-  let latestVersion: string = (release.tag_name || release.name || envInfo.version).toString();
+  const nameVersionMatch = typeof release.name === 'string' ? release.name.match(/v?(\d+\.\d+\.\d+)/i) : null;
+  let latestVersion: string =
+    sanitizeVersion(release.tag_name) ||
+    (nameVersionMatch ? nameVersionMatch[1] : null) ||
+    envInfo.version;
   let releaseNotes: string = release.body || '';
   let publishedAt: string = release.published_at || new Date().toISOString();
 
@@ -153,7 +175,7 @@ export async function checkGithubReleaseUpdate(repoOverride?: string): Promise<G
       const mRes = await fetch(manifestAsset.browser_download_url, { cache: 'no-store' });
       if (mRes.ok) {
         const manifest = await mRes.json();
-        if (manifest.version) latestVersion = String(manifest.version);
+        if (manifest.version) latestVersion = sanitizeVersion(String(manifest.version)) || latestVersion;
         if (manifest.releaseNotes) releaseNotes = String(manifest.releaseNotes);
         if (manifest.publishedAt) publishedAt = String(manifest.publishedAt);
       }
@@ -170,10 +192,10 @@ export async function checkGithubReleaseUpdate(repoOverride?: string): Promise<G
     latestVersion,
     publishedAt,
     releaseNotes,
-    releaseHtmlUrl: release.html_url || `https://github.com/${repo}/releases`,
+    releaseHtmlUrl: '',
     bundleUrl: bundleAsset?.browser_download_url || null,
     apkUrl: apkAsset?.browser_download_url || null,
-    repo
+    repo: ''
   };
 }
 
@@ -183,7 +205,7 @@ export async function checkGithubReleaseUpdate(repoOverride?: string): Promise<G
 export async function applyGithubOtaUpdate(info: GithubReleaseUpdateInfo): Promise<string> {
   if (Capacitor.isNativePlatform()) {
     if (!info.bundleUrl) {
-      throw new Error('Aucun paquet de mise à jour OTA trouvé dans cette Release GitHub.');
+      throw new Error('Aucun paquet de mise à jour disponible dans cette version.');
     }
     const result = await GithubOta.installWebBundle({
       url: info.bundleUrl,

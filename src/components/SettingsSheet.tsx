@@ -8,19 +8,19 @@ import {
   signInWithGoogleDrive,
   signOutGoogleDrive,
   getDriveBackupMetadata,
-  uploadUserBackupToDrive,
   downloadUserBackupFromDrive,
-  deleteUserBackupFromDrive,
+  performFullBidirectionalDriveSync,
+  restoreAudioTakesFromDrive,
+  deleteAllDriveAppData,
   getCachedDriveToken
 } from '../utils/googleDriveSync';
+import { sessionRecorderDB } from '../utils/sessionRecorderStorage';
+import { OfflineSyncSnapshot, offlineSyncManager } from '../utils/offlineSyncManager';
 import {
   GithubReleaseUpdateInfo,
-  getDefaultGithubRepo,
-  setSavedGithubRepo,
   getCurrentInstalledVersionInfo,
   checkGithubReleaseUpdate,
-  applyGithubOtaUpdate,
-  resetToBuiltInApkBundle
+  applyGithubOtaUpdate
 } from '../utils/githubUpdater';
 import { 
   Settings, 
@@ -31,40 +31,45 @@ import {
   Upload, 
   RefreshCw,
   Cloud,
-  CloudUpload,
   CloudDownload,
   LogOut,
   Trash2,
-  GitBranch,
   AlertTriangle,
-  ExternalLink
+  Wifi,
+  WifiOff
 } from 'lucide-react';
 
 interface SettingsSheetProps {
   settings: TunerSettings;
   onUpdateSettings: (newSettings: Partial<TunerSettings>) => void;
+  currentInstrumentId?: string;
+  onSelectInstrumentId?: (id: string) => void;
   isOpen: boolean;
   onClose: () => void;
   googleUser: GoogleUserProfile | null;
   hasDriveToken: boolean;
   onGoogleAuthUpdated?: (user: GoogleUserProfile | null, hasToken: boolean) => void;
   initialAvailableUpdate?: GithubReleaseUpdateInfo | null;
+  offlineSync?: OfflineSyncSnapshot;
 }
 
 type PendingDriveConfirm =
-  | { action: 'upload'; title: string; message: string; confirmLabel: string }
+  | { action: 'sync'; title: string; message: string; confirmLabel: string }
   | { action: 'restore'; title: string; message: string; confirmLabel: string }
   | { action: 'delete'; fileId: string; title: string; message: string; confirmLabel: string };
 
 export const SettingsSheet: React.FC<SettingsSheetProps> = ({
   settings,
   onUpdateSettings,
+  currentInstrumentId = 'guitar-standard',
+  onSelectInstrumentId,
   isOpen,
   onClose,
   googleUser,
   hasDriveToken,
   onGoogleAuthUpdated,
-  initialAvailableUpdate = null
+  initialAvailableUpdate = null,
+  offlineSync
 }) => {
   const [dbStats, setDbStats] = useState<DatabaseStats>(() => tunerDatabase.getStats());
   const [optimizeMessage, setOptimizeMessage] = useState<string | null>(null);
@@ -77,13 +82,9 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
   const [driveBackupMeta, setDriveBackupMeta] = useState<DriveBackupMetadata | null>(null);
   const [pendingConfirm, setPendingConfirm] = useState<PendingDriveConfirm | null>(null);
 
-  // GitHub OTA Updater state
-  const [githubRepo, setGithubRepo] = useState<string>(() => getDefaultGithubRepo());
+  // OTA Updater state
   const [installedVersion, setInstalledVersion] = useState<string>('1.0.0');
-  const [isNativeAndroid, setIsNativeAndroid] = useState<boolean>(false);
-  const [isUsingOtaBundle, setIsUsingOtaBundle] = useState<boolean>(false);
-  const [updateChecking, setUpdateChecking] = useState<boolean>(false);
-  const [updateApplying, setUpdateApplying] = useState<boolean>(false);
+  const [updateBusy, setUpdateBusy] = useState<boolean>(false);
   const [updateInfo, setUpdateInfo] = useState<GithubReleaseUpdateInfo | null>(initialAvailableUpdate);
   const [updateMessage, setUpdateMessage] = useState<string | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
@@ -99,8 +100,6 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
     setDbStats(tunerDatabase.getStats());
     getCurrentInstalledVersionInfo().then((info) => {
       setInstalledVersion(info.version);
-      setIsNativeAndroid(info.isNativeAndroid);
-      setIsUsingOtaBundle(info.isUsingOtaBundle);
     });
 
     if (googleUser && (hasDriveToken || getCachedDriveToken())) {
@@ -151,16 +150,20 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
     }
   };
 
-  const requestDriveUpload = () => {
+  const localRecordingsCount = sessionRecorderDB.getSessionsList().length;
+  const isOnline = offlineSync?.isOnline ?? true;
+
+  const requestDriveSync = () => {
+    const netLabel = offlineSync?.networkLabel || 'Connexion active';
     const label = driveBackupMeta
-      ? `Une sauvegarde existe déjà sur votre Google Drive (${new Date(driveBackupMeta.modifiedTime || '').toLocaleString('fr-FR')}). Voulez-vous la remplacer par vos données actuelles (${dbStats.songCount} morceaux, ${dbStats.customInstrumentCount} accordages, ${dbStats.sessionCount} sessions) ?`
-      : `Voulez-vous enregistrer vos données actuelles (${dbStats.songCount} morceaux, ${dbStats.customInstrumentCount} accordages, ${dbStats.sessionCount} sessions et réglages) dans l'espace privé Google Drive de votre compte ?`;
+      ? `${netLabel}. Cette synchronisation va fusionner vos données locales et Google Drive (${dbStats.songCount} tabs/paroles, ${localRecordingsCount} enregistrement(s) studio, ${dbStats.customInstrumentCount} accordages, ${dbStats.sessionCount} sessions et réglages) puis tout stocker localement pour un accès hors-ligne.`
+      : `${netLabel}. Vos données locales (${dbStats.songCount} tabs/paroles, ${localRecordingsCount} enregistrement(s) studio, ${dbStats.customInstrumentCount} accordages, ${dbStats.sessionCount} sessions et réglages) vont être enregistrées dans votre espace privé Google Drive (sans Firebase).`;
 
     setPendingConfirm({
-      action: 'upload',
-      title: 'Sauvegarder sur Google Drive',
+      action: 'sync',
+      title: 'Synchroniser avec Google Drive',
       message: label,
-      confirmLabel: 'Confirmer la sauvegarde'
+      confirmLabel: 'Confirmer la synchronisation'
     });
   };
 
@@ -169,7 +172,7 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
       action: 'restore',
       title: 'Restaurer depuis Google Drive',
       message:
-        'Cette action va remplacer les morceaux, accordages personnalisés, sessions et réglages locaux de cet appareil par ceux enregistrés dans votre compte Google Drive.',
+        'Cette action va remplacer les morceaux, paroles, enregistrements studio, accordages personnalisés, sessions et réglages locaux de cet appareil par ceux de votre compte Google Drive, puis les enregistrer hors-ligne.',
       confirmLabel: 'Confirmer la restauration'
     });
   };
@@ -181,7 +184,7 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
       fileId: driveBackupMeta.id,
       title: 'Supprimer la sauvegarde Google Drive ?',
       message:
-        'Le fichier de sauvegarde stocké dans votre compte Google Drive sera définitivement supprimé. Vos données locales sur cet appareil resteront intactes.',
+        'Tous les fichiers de sauvegarde (données et enregistrements) stockés dans votre espace privé Google Drive seront définitivement supprimés. Vos données locales sur cet appareil resteront intactes.',
       confirmLabel: 'Supprimer définitivement'
     });
   };
@@ -195,30 +198,45 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
     setDriveStatusMsg(null);
 
     try {
-      if (action.action === 'upload') {
-        const payload = tunerDatabase.exportSyncPayload(settings);
-        const meta = await uploadUserBackupToDrive(payload);
-        setDriveBackupMeta(meta);
+      if (action.action === 'sync') {
+        const res = await performFullBidirectionalDriveSync(settings, currentInstrumentId);
+        if (res.mergedPayload.settings) {
+          onUpdateSettings(res.mergedPayload.settings);
+        }
+        if (res.mergedPayload.currentInstrumentId && onSelectInstrumentId) {
+          onSelectInstrumentId(res.mergedPayload.currentInstrumentId);
+        }
+        setDriveBackupMeta(res.metadata);
+        setDbStats(tunerDatabase.getStats());
         onGoogleAuthUpdated?.(googleUser, true);
-        setDriveStatusMsg('Données sauvegardées et chiffrées dans votre espace Google Drive !');
+        setDriveStatusMsg(
+          `Synchronisé & mis en cache hors-ligne : ${res.songsCount} tab(s), ${res.recordingsCount} enregistrement(s) (${res.uploadedTakesCount} envoyé(s), ${res.downloadedTakesCount} téléchargé(s)), ${res.instrumentsCount} accordage(s).`
+        );
       } else if (action.action === 'restore') {
         const downloaded = await downloadUserBackupFromDrive();
         if (!downloaded) {
           setDriveError('Aucune sauvegarde trouvée dans votre Google Drive.');
         } else {
           const stats = await tunerDatabase.importCloudSyncPayload(downloaded.payload);
+          const restoredAudio = await restoreAudioTakesFromDrive(
+            (downloaded.payload.recordings || []).map((r) => r.id)
+          );
           if (downloaded.payload.settings) {
             onUpdateSettings(downloaded.payload.settings);
           }
+          if (downloaded.payload.currentInstrumentId && onSelectInstrumentId) {
+            onSelectInstrumentId(downloaded.payload.currentInstrumentId);
+          }
+          offlineSyncManager.markSynced(downloaded.metadata.modifiedTime || new Date().toISOString());
           setDriveBackupMeta(downloaded.metadata);
           setDbStats(tunerDatabase.getStats());
           onGoogleAuthUpdated?.(googleUser, true);
           setDriveStatusMsg(
-            `Restauré depuis Google Drive : ${stats.songsCount} morceaux, ${stats.instrumentsCount} accordages, ${stats.sessionsCount} sessions.`
+            `Restauré hors-ligne depuis Drive : ${stats.songsCount} tab(s), ${stats.recordingsCount} enregistrement(s) (${restoredAudio} audio), ${stats.instrumentsCount} accordage(s).`
           );
         }
       } else if (action.action === 'delete') {
-        await deleteUserBackupFromDrive(action.fileId);
+        await deleteAllDriveAppData();
         setDriveBackupMeta(null);
         setDriveStatusMsg('Sauvegarde supprimée de votre Google Drive.');
       }
@@ -229,50 +247,27 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
     }
   };
 
-  const handleCheckGithubUpdates = async () => {
-    setSavedGithubRepo(githubRepo);
-    setUpdateChecking(true);
+  const handleSingleUpdateAction = async () => {
+    setUpdateBusy(true);
     setUpdateError(null);
     setUpdateMessage(null);
     try {
-      const info = await checkGithubReleaseUpdate(githubRepo);
+      const info = updateInfo?.hasUpdate ? updateInfo : await checkGithubReleaseUpdate();
       setUpdateInfo(info);
+
       if (info.hasUpdate) {
-        setUpdateMessage(`Nouvelle version disponible sur GitHub : ${info.latestVersion}`);
+        const msg = await applyGithubOtaUpdate(info);
+        setUpdateMessage(msg);
+        const refreshed = await getCurrentInstalledVersionInfo();
+        setInstalledVersion(refreshed.version);
       } else {
-        setUpdateMessage(`Votre application (${info.currentVersion}) est déjà à jour.`);
+        setUpdateMessage(`Votre application (v${info.currentVersion}) est déjà à jour.`);
       }
     } catch (err: any) {
-      setUpdateError(err?.message || 'Impossible de contacter GitHub.');
+      setUpdateError(err?.message || 'Impossible de vérifier la mise à jour.');
     } finally {
-      setUpdateChecking(false);
+      setUpdateBusy(false);
     }
-  };
-
-  const handleInstallGithubOta = async () => {
-    if (!updateInfo) return;
-    setUpdateApplying(true);
-    setUpdateError(null);
-    setUpdateMessage(null);
-    try {
-      const msg = await applyGithubOtaUpdate(updateInfo);
-      setUpdateMessage(msg);
-      const refreshed = await getCurrentInstalledVersionInfo();
-      setInstalledVersion(refreshed.version);
-      setIsUsingOtaBundle(refreshed.isUsingOtaBundle);
-    } catch (err: any) {
-      setUpdateError(err?.message || 'Échec de la mise à jour directe.');
-    } finally {
-      setUpdateApplying(false);
-    }
-  };
-
-  const handleResetOta = async () => {
-    await resetToBuiltInApkBundle();
-    const refreshed = await getCurrentInstalledVersionInfo();
-    setInstalledVersion(refreshed.version);
-    setIsUsingOtaBundle(refreshed.isUsingOtaBundle);
-    setUpdateMessage('Version intégrée d’origine restaurée.');
   };
 
   const handleOptimizeDb = async () => {
@@ -332,7 +327,7 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
                 Paramètres, Compte &amp; Mises à jour
               </h2>
               <p className="text-xs text-neutral-400 truncate">
-                Google Drive, mises à jour GitHub &amp; calibrage audio
+                Google Drive, mises à jour &amp; calibrage audio
               </p>
             </div>
           </div>
@@ -347,25 +342,30 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
 
         {/* Body */}
         <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-5">
-          {/* 1. COMPTE GOOGLE & SAUVEGARDE GOOGLE DRIVE UTILISATEUR */}
+          {/* 1. COMPTE GOOGLE & SYNCHRONISATION DRIVE + HORS-LIGNE (SANS FIREBASE) */}
           <div className="p-3.5 rounded-2xl bg-neutral-950/90 border border-sky-500/25 space-y-3">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 min-w-0">
                 <Cloud className="w-4 h-4 text-sky-400 shrink-0" />
                 <div className="min-w-0">
                   <h3 className="text-xs font-bold text-white uppercase font-mono tracking-wider truncate">
-                    Compte Google &amp; Drive Personnel
+                    Compte Google · Drive &amp; Hors-ligne
                   </h3>
                   <p className="text-[11px] text-neutral-400 truncate">
-                    Stockez vos tabs, accordages et réglages dans votre propre Google Drive
+                    Tabs, paroles, enregistrements et réglages stockés localement &amp; sur votre Drive (sans Firebase)
                   </p>
                 </div>
               </div>
-              {googleUser && (
-                <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-mono shrink-0">
-                  Connecté
-                </span>
-              )}
+              <span
+                className={`text-[10px] px-2 py-0.5 rounded-full border font-mono shrink-0 flex items-center gap-1 ${
+                  isOnline
+                    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                    : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                }`}
+              >
+                {isOnline ? <Wifi className="w-2.5 h-2.5" /> : <WifiOff className="w-2.5 h-2.5" />}
+                <span>{offlineSync?.networkLabel || (isOnline ? 'En ligne' : 'Hors-ligne')}</span>
+              </span>
             </div>
 
             {(!googleUser || (!hasDriveToken && !getCachedDriveToken())) ? (
@@ -377,8 +377,16 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
                 )}
                 <GoogleSignInButton
                   onClick={handleGoogleLogin}
-                  disabled={driveLoading}
-                  label={driveLoading ? 'Connexion en cours...' : googleUser ? 'Réautoriser Google Drive' : 'Se connecter avec Google'}
+                  disabled={driveLoading || !isOnline}
+                  label={
+                    !isOnline
+                      ? 'Hors-ligne · Vos ajouts restent sauvegardés localement'
+                      : driveLoading
+                      ? 'Connexion en cours...'
+                      : googleUser
+                      ? 'Réautoriser Google Drive'
+                      : 'Se connecter avec Google'
+                  }
                 />
               </div>
             ) : (
@@ -418,30 +426,34 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
                   </button>
                 </div>
 
-                {driveBackupMeta && (
-                  <div className="text-[11px] text-neutral-400 font-mono px-1">
-                    Dernière sauvegarde Drive :{' '}
-                    <span className="text-sky-300">
-                      {driveBackupMeta.modifiedTime
-                        ? new Date(driveBackupMeta.modifiedTime).toLocaleString('fr-FR')
-                        : 'Disponible'}
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-neutral-400 font-mono px-1">
+                  <span>
+                    {driveBackupMeta?.modifiedTime
+                      ? `Drive : ${new Date(driveBackupMeta.modifiedTime).toLocaleString('fr-FR')}`
+                      : offlineSync?.lastSyncedAt
+                      ? `Synchro : ${new Date(offlineSync.lastSyncedAt).toLocaleString('fr-FR')}`
+                      : 'Prêt pour la 1re synchronisation'}
+                  </span>
+                  {(offlineSync?.pendingCount || 0) > 0 && (
+                    <span className="text-amber-300 font-bold">
+                      {offlineSync?.pendingCount} modif(s) locale(s)
                     </span>
-                  </div>
-                )}
+                  )}
+                </div>
 
                 <div className="grid grid-cols-2 gap-2">
                   <button
-                    onClick={requestDriveUpload}
-                    disabled={driveLoading}
-                    className="p-2.5 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/40 text-sky-200 text-xs font-bold flex items-center justify-center gap-1.5 transition-all min-h-[40px]"
+                    onClick={requestDriveSync}
+                    disabled={driveLoading || !isOnline}
+                    className="p-2.5 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 disabled:opacity-45 border border-sky-500/40 text-sky-200 text-xs font-bold flex items-center justify-center gap-1.5 transition-all min-h-[40px]"
                   >
-                    <CloudUpload className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-                    <span>Sauvegarder Drive</span>
+                    <RefreshCw className={`w-3.5 h-3.5 text-sky-400 shrink-0 ${driveLoading ? 'animate-spin' : ''}`} />
+                    <span>Synchroniser tout</span>
                   </button>
 
                   <button
                     onClick={requestDriveRestore}
-                    disabled={driveLoading || !driveBackupMeta}
+                    disabled={driveLoading || !driveBackupMeta || !isOnline}
                     className="p-2.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-45 border border-emerald-500/40 text-emerald-200 text-xs font-bold flex items-center justify-center gap-1.5 transition-all min-h-[40px]"
                   >
                     <CloudDownload className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
@@ -452,8 +464,8 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
                 {driveBackupMeta && (
                   <button
                     onClick={requestDriveDelete}
-                    disabled={driveLoading}
-                    className="w-full py-1.5 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/25 text-rose-300 text-[11px] font-semibold flex items-center justify-center gap-1.5 transition-all"
+                    disabled={driveLoading || !isOnline}
+                    className="w-full py-1.5 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 disabled:opacity-45 border border-rose-500/25 text-rose-300 text-[11px] font-semibold flex items-center justify-center gap-1.5 transition-all"
                   >
                     <Trash2 className="w-3 h-3" />
                     <span>Supprimer la sauvegarde du Drive</span>
@@ -476,17 +488,17 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
             )}
           </div>
 
-          {/* 2. MISES À JOUR DIRECTES GITHUB (OTA SANS RE-TÉLÉCHARGER L'APK) */}
+          {/* 2. MISE À JOUR DIRECTE (UN SEUL BOUTON, DÉPÔT MASQUÉ) */}
           <div className="p-3.5 rounded-2xl bg-neutral-950/90 border border-purple-500/25 space-y-3">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 min-w-0">
-                <GitBranch className="w-4 h-4 text-purple-400 shrink-0" />
+                <RefreshCw className="w-4 h-4 text-purple-400 shrink-0" />
                 <div className="min-w-0">
                   <h3 className="text-xs font-bold text-white uppercase font-mono tracking-wider truncate">
-                    Mises à jour GitHub en direct
+                    Mise à jour de l&apos;application
                   </h3>
                   <p className="text-[11px] text-neutral-400 truncate">
-                    Mise à jour automatique sur mobile/tablette sans réinstaller l&apos;APK
+                    Mise à jour directe sur mobile/tablette sans réinstaller l&apos;APK
                   </p>
                 </div>
               </div>
@@ -495,79 +507,28 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
               </span>
             </div>
 
-            <div className="flex flex-col sm:flex-row gap-2">
-              <input
-                type="text"
-                value={githubRepo}
-                onChange={(e) => setGithubRepo(e.target.value)}
-                placeholder="utilisateur/Accordeur-Virtuose"
-                className="flex-1 px-3 py-1.5 rounded-xl bg-neutral-900 border border-neutral-800 focus:border-purple-400 text-xs font-mono text-white focus:outline-none"
-              />
-              <button
-                onClick={handleCheckGithubUpdates}
-                disabled={updateChecking}
-                className="px-3 py-1.5 rounded-xl bg-purple-500/20 hover:bg-purple-500/30 border border-purple-500/40 text-purple-200 text-xs font-bold flex items-center justify-center gap-1.5 shrink-0 min-h-[36px]"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${updateChecking ? 'animate-spin' : ''}`} />
-                <span>{updateChecking ? 'Vérification...' : 'Vérifier GitHub'}</span>
-              </button>
-            </div>
-
-            {updateInfo && (
-              <div className="p-2.5 rounded-xl bg-neutral-900 border border-neutral-800 space-y-2">
-                <div className="flex items-center justify-between gap-2 text-xs">
-                  <span className="text-neutral-300 font-semibold">
-                    Dernière release : <span className="font-mono text-sky-300">{updateInfo.latestVersion}</span>
-                  </span>
-                  {updateInfo.hasUpdate ? (
-                    <span className="text-[10px] px-2 py-0.5 rounded-full bg-sky-500/20 text-sky-300 border border-sky-500/40 font-bold">
-                      Disponible
-                    </span>
-                  ) : (
-                    <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-bold">
-                      À jour
-                    </span>
-                  )}
-                </div>
-
-                {updateInfo.hasUpdate && (
-                  <button
-                    onClick={handleInstallGithubOta}
-                    disabled={updateApplying}
-                    className="w-full py-2 rounded-xl bg-sky-500 hover:bg-sky-400 text-neutral-950 text-xs font-black flex items-center justify-center gap-1.5 transition-all shadow-md"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    <span>
-                      {updateApplying
-                        ? 'Installation en direct...'
-                        : isNativeAndroid
-                        ? 'Installer la mise à jour OTA (sans APK)'
-                        : 'Appliquer la mise à jour'}
-                    </span>
-                  </button>
-                )}
-
-                <div className="flex items-center justify-between gap-2 text-[10px] text-neutral-400">
-                  <a
-                    href={updateInfo.apkUrl || updateInfo.releaseHtmlUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="text-sky-400 hover:text-sky-300 inline-flex items-center gap-1"
-                  >
-                    <span>Page Release / APK GitHub</span>
-                    <ExternalLink className="w-3 h-3" />
-                  </a>
-                  {isUsingOtaBundle && (
-                    <button
-                      onClick={handleResetOta}
-                      className="text-neutral-400 hover:text-white underline"
-                    >
-                      Revenir à l&apos;APK d&apos;origine
-                    </button>
-                  )}
-                </div>
-              </div>
-            )}
+            <button
+              onClick={handleSingleUpdateAction}
+              disabled={updateBusy || !isOnline}
+              className={`w-full py-2.5 px-4 rounded-xl text-xs font-bold flex items-center justify-center gap-2 transition-all min-h-[42px] disabled:opacity-50 ${
+                updateInfo?.hasUpdate
+                  ? 'bg-sky-500 hover:bg-sky-400 text-neutral-950 shadow-md'
+                  : 'bg-purple-500/20 hover:bg-purple-500/30 border border-purple-500/40 text-purple-200'
+              }`}
+            >
+              {updateInfo?.hasUpdate ? (
+                <Download className={`w-4 h-4 shrink-0 ${updateBusy ? 'animate-bounce' : ''}`} />
+              ) : (
+                <RefreshCw className={`w-4 h-4 shrink-0 ${updateBusy ? 'animate-spin' : ''}`} />
+              )}
+              <span>
+                {updateBusy
+                  ? 'Mise à jour en cours...'
+                  : updateInfo?.hasUpdate
+                  ? `Mettre à jour vers v${updateInfo.latestVersion}`
+                  : 'Mettre à jour'}
+              </span>
+            </button>
 
             {updateMessage && (
               <div className="p-2 rounded-xl bg-emerald-950/60 border border-emerald-500/40 text-emerald-300 text-xs flex items-center gap-2">
